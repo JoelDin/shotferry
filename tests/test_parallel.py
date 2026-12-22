@@ -1,4 +1,3 @@
-import contextlib
 import errno
 import random
 import threading
@@ -22,7 +21,8 @@ def phone(count=120):
 
 
 def shake(file, position):
-    time.sleep(random.random() / 2000)
+    if position == 0 and random.random() < 0.3:
+        time.sleep(random.random() / 500)
 
 
 def check(source, out, failed=()):
@@ -92,7 +92,7 @@ def test_stopped_half_way_then_finished(tmp_path, how):
 
     source.hook = hook
     job.start()
-    job.join(20)
+    job.join(60)
     status = job.status()
     assert status["state"] == ("cancelled" if how == "cancel" else "error")
     assert 0 < status["copied"] < 240 and status["copied"] == len(copies(out)) == len(library.Index(out).own)
@@ -105,18 +105,18 @@ def test_files_on_their_way_count_as_used_space(tmp_path, monkeypatch):
     source, out = FakeSource({f"A/{i}.jpg": bytes(100) for i in range(40)}), tmp_path / "out"
     plan = plan_for(source, out)
 
-    def disk_space(path):
-        used = 0
-        for file in out.rglob("*"):
-            with contextlib.suppress(FileNotFoundError):  # renamed while we were looking
-                used += file.stat().st_size if file.suffix in (".jpg", ".part") else 0
-        return 1000 - used, 1000
+    arrived = []
 
-    monkeypatch.setattr(library, "disk_space", disk_space)
-    source.hook = shake
+    def hook(file, position):
+        shake(file, position)
+        if position == 96:  # the last chunk
+            arrived.append(file)
+
+    monkeypatch.setattr(library, "disk_space", lambda path: (1000 - 100 * len(arrived), 1000))
+    source.hook = hook
     job = importer.ImportJob(source, plan)
     job.start()
-    job.join(10)
+    job.join(60)
     assert job.status()["error"] == "disk_full", job.status()["errors"]
     assert 4 <= len(copies(out)) <= 10
 

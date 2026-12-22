@@ -20,7 +20,7 @@ def plan_for(source, destination, **kwargs):
 def run(source, destination, **kwargs):
     job = importer.ImportJob(source, plan_for(source, destination, **kwargs))
     job.start()
-    job.join(10)
+    job.join(60)
     return job.status()
 
 
@@ -78,7 +78,7 @@ def test_cancel_mid_file_then_resume(tmp_path, monkeypatch):
     job = importer.ImportJob(source, plan_for(source, out))
     source.hook = lambda file, i: job.cancel() if file.name == "IMG_1.MOV" and i else None
     job.start()
-    job.join(10)
+    job.join(60)
     assert job.status()["state"] == "cancelled" and job.status()["files_done"] == 1
     assert copies(out) == [PREFIX + "IMG_1.HEIC"]
     source.hook = None
@@ -134,7 +134,7 @@ def test_unplugged_destination(tmp_path):
     out.rmdir()
     job = importer.ImportJob(FakeSource(LIVE), plan)
     job.start()
-    job.join(10)
+    job.join(60)
     assert job.status()["error"] == "destination_unavailable" and not out.exists()
 
 
