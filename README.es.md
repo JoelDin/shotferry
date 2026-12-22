@@ -95,6 +95,8 @@ También sirven las tarjetas de memoria, las cámaras que aparecen como un disco
 - **Avisa antes.** Cuántos archivos son, cuánto ocupan y si caben, antes de que pulses Copiar.
 - **Las Live Photos siguen juntas.** La foto y su vídeo llevan la misma fecha y el mismo nombre.
 - **Fechas de verdad.** La de dentro de la foto o el vídeo; si no tiene, la del nombre; y si no, la del móvil.
+  Los vídeos de iPhone usan la hora local del sitio donde los grabaste.
+- **Varios archivos a la vez** si el móvil lo permite, pero nombrados y apuntados de uno en uno.
 - **En español y en inglés, con tema claro y oscuro.**
 
 ## Dónde acaban las fotos
@@ -108,7 +110,10 @@ Imágenes/iPhone de Lucía/
 ```
 
 En **Opciones avanzadas** puedes ordenar por día o por año, juntarlo todo en una carpeta, conservar las carpetas del
-móvil o mantener los nombres originales.
+móvil o mantener los nombres originales. Lo que haya en un iPhone que no sea foto ni vídeo va a `_otros/`.
+
+¿Has cambiado de idea? **Deshacer el orden por fecha** devuelve lo que copió Shotferry a las carpetas y los nombres que
+tenía en el móvil, y **Volver a ordenar por fecha** lo revierte. Solo se mueven: no se borra nada ni se copia dos veces.
 
 ## Preguntas
 

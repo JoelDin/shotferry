@@ -145,7 +145,7 @@ def test_iphone_scan_and_read():
     afc = FakeAfc()
     source = iphone.IPhoneSource(Device("iphone:x", "iphone", "p"), None, afc)
     files = source.scan(nothing, never)
-    assert [f.path for f in files] == ["DCIM/100APPLE/IMG_1.HEIC", "DCIM/100APPLE/IMG_1.MOV"]
+    assert [f.path for f in files] == [f"DCIM/100APPLE/{n}" for n in ("IMG_1.HEIC", "IMG_1.MOV", "note.txt")]
     assert b"".join(source.read(files[0])) == b"hello"
     partial = source.read(files[0])
     next(partial)

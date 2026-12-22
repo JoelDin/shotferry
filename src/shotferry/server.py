@@ -18,7 +18,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from . import __version__, config, importer, library, metadata
+from . import __version__, config, importer, library, metadata, organize
 from .models import CATEGORIES, SourceError
 
 WEB_DIR = Path(__file__).parent / "web"
@@ -80,6 +80,7 @@ class App:
         self.scan = self._idle_scan()
         self.scan_cancel = threading.Event()
         self.scan_thread = None
+        self.organizing = False
         self.plan = None  # (plan_id, Plan)
         self.job: importer.ImportJob | None = None
 
@@ -89,7 +90,7 @@ class App:
 
     def busy(self) -> bool:
         with self.lock:
-            return self.scan["state"] == "running" or bool(self.job and self.job.active)
+            return self.organizing or self.scan["state"] == "running" or bool(self.job and self.job.active)
 
     def _check_free(self) -> None:
         if self.busy():
@@ -171,7 +172,7 @@ class App:
         }
 
     def _summary(self, files: list) -> dict:
-        totals = {"photo": [0, 0], "video": [0, 0], "sidecar": [0, 0]}
+        totals = {"photo": [0, 0], "video": [0, 0], "sidecar": [0, 0], "other": [0, 0]}
         categories = {c: {"files": 0, "bytes": 0} for c in CATEGORIES}
         months: dict[str, dict] = {}
         dates = []
@@ -200,6 +201,7 @@ class App:
             "photo_bytes": totals["photo"][1],
             "video_bytes": totals["video"][1],
             "live_photos": live,
+            "others": totals["other"][0],
             "oldest": _iso(min(dates, default=None)),
             "newest": _iso(max(dates, default=None)),
             "categories": categories,
@@ -250,7 +252,7 @@ class App:
         if file is None:
             return None
         extension = os.path.splitext(file.name)[1].lower()
-        if importer.kind_of(file.name) == "sidecar" or file.size > MAX_THUMB_SOURCE:
+        if importer.kind_of(file.name) in ("sidecar", "other") or file.size > MAX_THUMB_SOURCE:
             return None
         if importer.kind_of(file.name) == "video" and not shutil.which("ffmpeg"):
             return None
@@ -332,6 +334,18 @@ class App:
         return {"state": "idle", "phase": "copy", "eta": None, "current": "", "last_file_id": None,
                 "errors": [], "destination": "", "error": None, **zero}  # fmt: skip
 
+    def organize(self, destination: str, undo: bool) -> dict:
+        _folder(destination)
+        with self.lock:
+            self._check_free()
+            self.organizing = True
+            self.plan = None
+        try:
+            return organize.rearrange(destination, undo)
+        finally:
+            with self.lock:
+                self.organizing = False
+
     def verify(self, destination: str) -> dict:
         with self.lock:
             self._check_free()
@@ -340,9 +354,14 @@ class App:
         return importer.verify(device, files, destination)
 
 
-def reveal(path: str) -> None:
+def _folder(path: str) -> str:
     if not os.path.isabs(path) or not os.path.isdir(path):
         raise ApiError(404, "not_found", "no such folder")
+    return path
+
+
+def reveal(path: str) -> None:
+    _folder(path)
     program = "explorer" if sys.platform == "win32" else "open" if sys.platform == "darwin" else "xdg-open"
     process = subprocess.Popen(
         [program, os.path.normpath(path)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
@@ -503,7 +522,7 @@ class Handler(BaseHTTPRequestHandler):
                 path = query.get("path", "")
                 if not os.path.isabs(path):
                     raise ApiError(400, "bad_destination")
-                result = library.destination_info(path)
+                result = {**library.destination_info(path), **organize.available(path)}
             case ("POST", "plan"):
                 result = app.make_plan(body)
             case ("POST", "import"):
@@ -517,6 +536,10 @@ class Handler(BaseHTTPRequestHandler):
                 result = {"ok": True}
             case ("POST", "verify"):
                 result = app.verify(str(body["destination"]))
+            case ("POST", "organize"):
+                if body.get("action") not in ("undo", "redo"):
+                    raise ApiError(400, "bad_request", "unknown action")
+                result = app.organize(str(body["destination"]), body["action"] == "undo")
             case ("GET", "history"):
                 result = {"imports": config.load_history()}
             case ("POST", "reveal"):

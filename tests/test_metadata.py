@@ -2,6 +2,7 @@ import io
 import struct
 from datetime import datetime, timezone
 
+import pytest
 from PIL import Image
 
 from shotferry import metadata
@@ -50,3 +51,20 @@ def test_thumbnail_is_small_and_upright():
     result = Image.open(io.BytesIO(metadata.thumbnail(jpeg(orientation=6))))
     assert result.size == (160, 320)
     assert metadata.thumbnail(b"not an image") is None
+
+
+@pytest.mark.parametrize("version", [b"", b"\0\0\0\0"], ids=["mov", "mp4"])
+def test_video_uses_the_time_of_the_place(tmp_path, version):
+    def box(kind, *content):
+        data = b"".join(content)
+        return struct.pack(">I4s", len(data) + 8, kind) + data
+
+    names = [b"com.apple.quicktime.make", b"com.apple.quicktime.creationdate"]
+    keys = box(b"keys", bytes(4), struct.pack(">I", 2), *(box(b"mdta", n) for n in names))
+    values = [b"Apple", b"2023-08-09T07:06:05+0900"]
+    items = [box(struct.pack(">I", i), box(b"data", bytes(8), v)) for i, v in enumerate(values, 1)]
+    meta = box(b"meta", version, box(b"hdlr", bytes(24)), keys, box(b"ilst", *items))
+    header = box(b"mvhd", bytes(4), struct.pack(">I", 3_700_000_000), bytes(8))
+    video = tmp_path / "v.mov"
+    video.write_bytes(box(b"ftyp", b"qt  ") + box(b"mdat", bytes(50)) + box(b"moov", header, meta))
+    assert metadata.embedded_date(video) == datetime(2023, 8, 9, 7, 6, 5)

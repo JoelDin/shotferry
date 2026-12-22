@@ -1,6 +1,6 @@
 import { t } from './i18n.js';
-import { $, h, swap, icon, api, bytes, num, date, thumb, errorText, fail } from './util.js';
-import { previewDialog, pickFolder, joinPath, placeName, verifyBlock } from './dialogs.js';
+import { $, h, swap, icon, api, bytes, num, date, thumb, errorText, fail, toast } from './util.js';
+import { confirmDialog, previewDialog, pickFolder, joinPath, placeName, verifyBlock } from './dialogs.js';
 import { app, saveSettings, show } from './app.js';
 import * as copy from './copy.js';
 
@@ -33,7 +33,7 @@ export function render() {
   if (!s.files) { view.replaceChildren(head, h('p', { class: 'card center' }, t('empty_phone'))); return; }
   const stat = (label, value, note) => h('div', { class: 'stat' }, h('dt', null, label), h('dd', null, value, note ? h('small', null, note) : null));
   view.replaceChildren(head,
-    h('dl', { class: 'stats' }, stat(t('photos'), num(s.photos)), stat(t('videos'), num(s.videos), s.live_photos ? t('live_part', { n: s.live_photos }) : ''), stat(t('total_size'), bytes(s.bytes))),
+    h('dl', { class: 'stats' }, stat(t('photos'), num(s.photos)), stat(t('videos'), num(s.videos), s.live_photos ? t('live_part', { n: s.live_photos }) : ''), stat(t('total_size'), bytes(s.bytes), s.others ? t('others_part', { n: s.others }) : '')),
     h('div', { class: 'cols' },
       h('div', { class: 'card main-col' },
         h('div', { class: 'tabs', role: 'tablist' }, ['overview', 'browse'].map((tab) => h('button', {
@@ -310,17 +310,30 @@ function renderDest() {
     sel.dest ? h('div', { class: `chosen ${info && !info.writable ? 'bad' : ''}` }, icon('folder', 26), h('div', { class: 'grow' },
       h('strong', null, sel.dest.split(/[\\/]/).filter(Boolean).pop() || sel.dest), h('p', { class: 'path', id: 'dest-path' }, sel.dest), h('p', { class: 'small' }, note),
       info ? space(info.free, info.total) : null)) : null,
+    info?.undoable ? h('button', { class: 'btn ghost small', type: 'button', id: 'btn-undo', 'data-k': 'undo', onclick: () => organize('undo', info.undoable) }, t('undo')) : null,
+    info?.redoable ? h('button', { class: 'btn ghost small', type: 'button', id: 'btn-redo', 'data-k': 'redo', onclick: () => organize('redo', info.redoable) }, t('redo')) : null,
     h('button', { class: 'btn wide', type: 'button', id: 'btn-pick-dest', 'data-k': 'pick', onclick: async () => { const p = await pickFolder('dest'); if (p) setDestination(p); } }, icon('plus', 16), t('dest_other')),
     recent.length ? [h('h3', null, t('dest_recent')), h('ul', { class: 'places' }, recent.map((p, i) => card(`r${i}`, p, 'history', p.split(/[\\/]/).filter(Boolean).pop() || p, h('small', { class: 'path' }, p))))] : null,
     h('h3', null, t('dest_places')),
     h('ul', { class: 'places' }, places.map((p, i) => card(`p${i}`, joinPath(p.path, name), p.kind, `${placeName(p)} › ${name}`, p.kind === 'drive' || p.kind === 'pictures' ? space(p.free, p.total) : null))));
 }
 
+async function organize(action, n) {
+  const destination = sel.dest;
+  if (!(await confirmDialog({ title: t(`${action}_q`), body: t(`${action}_body`, { n }), yes: t(`${action}_yes`), no: t('cancel') }))) return;
+  toast(t('organizing'));
+  try {
+    const done = await api('/api/organize', { destination, action });
+    toast([t('organized', { n: done.moved }), done.missing ? t('organize_missing', { n: done.missing }) : ''].join(' ').trim());
+  } catch (e) { fail(e); }
+  if (sel.dest === destination) setDestination(destination);
+}
+
 const EXAMPLES = { month: '2024/2024-07/', day: '2024/2024-07-15/', year: '2024/', flat: '', original: 'DCIM/100APPLE/' };
 
 function options() {
   const layout = app.settings.layout || 'month';
-  return { layout, rename: layout !== 'original' && app.settings.rename !== false };
+  return { layout, rename: layout !== 'original' && app.settings.rename !== false, language: document.documentElement.lang };
 }
 
 function examplePath() {

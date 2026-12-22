@@ -10,6 +10,7 @@ import os
 import sys
 import threading
 import time
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path
@@ -17,7 +18,6 @@ from pathlib import Path
 from . import config, library, metadata
 from .models import (
     IMAGE_EXTENSIONS,
-    SIDECAR_EXTENSIONS,
     VIDEO_EXTENSIONS,
     Device,
     MediaFile,
@@ -54,11 +54,7 @@ class _FileError(Exception):
 # ---------------------------------------------------------------- what is on the device
 
 
-def kind_of(name: str) -> str:
-    extension = os.path.splitext(name)[1].lower()
-    if extension in VIDEO_EXTENSIONS:
-        return "video"
-    return "sidecar" if extension in SIDECAR_EXTENSIONS else "photo"
+kind_of = library.kind_of
 
 
 def quick_date(file: MediaFile) -> datetime | None:
@@ -76,7 +72,8 @@ def groups(files: list[MediaFile]) -> list[list[MediaFile]]:
     """Files that belong together, photo first, then video, then sidecar."""
     found: dict[tuple, list[MediaFile]] = {}
     for file in files:
-        found.setdefault((file.folder, library.group_stem(file.name)), []).append(file)
+        stem = file.name if kind_of(file.name) == "other" else library.group_stem(file.name)
+        found.setdefault((file.folder, stem), []).append(file)
     return [sorted(members, key=_member_order) for _, members in sorted(found.items())]
 
 
@@ -98,8 +95,10 @@ def apply_filters(files: list[MediaFile], filters: dict, ids: dict[int, MediaFil
 
     def matches(file: MediaFile) -> bool:
         kind = kind_of(file.name)
-        if kinds is not None and (kind if kind != "sidecar" else "photo") not in kinds:
-            return False
+        if kinds is not None:
+            needed = {"photo", "video"} if kind == "other" else {"photo" if kind == "sidecar" else kind}
+            if not needed <= kinds:  # neither photo nor video: only when asking for everything
+                return False
         if categories is not None and file.category not in categories:
             return False
         if folders is not None and not any(
@@ -138,6 +137,7 @@ class Plan:
     conflicts: list[dict]
     free: int
     examples: list[dict]
+    language: str = "en"
 
     @property
     def new(self) -> int:
@@ -210,13 +210,15 @@ def make_plan(device: Device, files: list[MediaFile], destination: str, filters:
             todo.append(new)
             anchors.append(anchor)
 
-    namer = library.Namer(path, index)
+    language = str(options.get("language", "en"))
+    namer = library.Namer(path, index, language)
     examples = []
     for members, anchor in itertools.islice(zip(todo, anchors), 5):
         names = namer.choose(members, quick_date(members[0]), layout, rename, anchor)
         examples += [{"from": f.path, "to": n} for f, n in zip(members, names)]
     free = library.disk_space(path)[0]
-    return Plan(device, path, layout, rename, todo, anchors, path.is_dir(), existing, conflicts, free, examples[:5])
+    return Plan(device, path, layout, rename, todo, anchors, path.is_dir(), existing, conflicts, free, examples[:5],
+                language)  # fmt: skip
 
 
 # ---------------------------------------------------------------- copy
@@ -263,6 +265,17 @@ def is_connected(device: Device) -> bool:
     return any(d.id == device.id and d.status == "ready" for d in sources.list_devices()[0])
 
 
+@dataclass
+class _Batch:
+    members: list[MediaFile]
+    anchor: tuple[str, str] | None
+    futures: list[Future]
+
+    @property
+    def done(self) -> bool:
+        return all(f.done() for f in self.futures)
+
+
 class ImportJob:
     def __init__(self, source: Source, plan: Plan, ids: dict[MediaFile, int] | None = None):
         self.source = source
@@ -271,6 +284,8 @@ class ImportJob:
         self.copied_paths: dict[int, Path] = {}
         self._lock = threading.Lock()
         self._cancel = threading.Event()
+        self._stop = threading.Event()  # another file made the whole job fail
+        self._remaining: dict[Path, int] = {}  # bytes still to come of each file being copied
         self._resume = threading.Event()
         self._resume.set()
         self._thread = threading.Thread(target=self._run, daemon=True)
@@ -340,9 +355,8 @@ class ImportJob:
         state, error, index = "done", None, None
         try:
             index = self._prepare()
-            namer = library.Namer(self.plan.destination, index)
-            for members, anchor in zip(self.plan.groups, self.plan.anchors):
-                self._copy_group(members, anchor, index, namer)
+            namer = library.Namer(self.plan.destination, index, self.plan.language)
+            self._copy_all(index, namer)
         except _Cancelled:
             state = "cancelled"
         except ImportFailure as failure:
@@ -413,7 +427,7 @@ class ImportJob:
 
     def _checkpoint(self) -> None:
         self._resume.wait()
-        if self._cancel.is_set():
+        if self._cancel.is_set() or self._stop.is_set():
             raise _Cancelled
 
     def _note(self, path: str, code: str, detail: str = "") -> None:
@@ -422,35 +436,78 @@ class ImportJob:
             if len(self._data["errors"]) < MAX_ERRORS_KEPT:
                 self._data["errors"].append({"path": path, "code": code, "detail": detail})
 
-    def _copy_group(self, members, anchor, index, namer) -> None:
-        ready: list[tuple[MediaFile, Path]] = []
+    def _copy_all(self, index, namer) -> None:
+        """Several files download at once, but only this thread names, moves and indexes them, one by one."""
+        workers = max(1, getattr(self.source, "parallel", 1))
+        groups = iter(zip(self.plan.groups, self.plan.anchors))
+        batches: list[_Batch] = []
+        with ThreadPoolExecutor(workers, thread_name_prefix="copy") as pool:
+            try:
+                more = True
+                while more or batches:
+                    while more and sum(not f.done() for b in batches for f in b.futures) < workers * 2:
+                        if (group := next(groups, None)) is None:
+                            more = False
+                            break
+                        members, anchor = group
+                        batches.append(_Batch(members, anchor, [pool.submit(self._fetch, f) for f in members]))
+                    if not any(b.done for b in batches):
+                        wait([f for b in batches for f in b.futures if not f.done()], return_when=FIRST_COMPLETED)
+                    for batch in [b for b in batches if b.done]:
+                        batches.remove(batch)
+                        self._finish_batch(batch, index, namer)
+            except BaseException:
+                self._stop.set()
+                self._resume.set()
+                for batch in batches:  # keep what arrived whole
+                    wait(batch.futures)
+                    with contextlib.suppress(_Cancelled, ImportFailure):
+                        self._finish_batch(batch, index, namer)
+                raise
+
+    def _finish_batch(self, batch: _Batch, index, namer) -> None:
+        errors = [e for f in batch.futures if (e := f.exception())]
+        ready = [
+            (file, future.result())
+            for file, future in zip(batch.members, batch.futures)
+            if not future.exception() and future.result()
+        ]
+        if not errors:
+            self._finish_group(ready, batch.anchor, index, namer)
+            return
+        with contextlib.suppress(ImportFailure):
+            self._finish_group(ready, batch.anchor, index, namer)
+        raise next((e for e in errors if not isinstance(e, _Cancelled)), errors[0])
+
+    def _fetch(self, file: MediaFile) -> Path | None:
+        """Runs in a worker. The complete temporary file, or None if this file could not be read."""
+        self._checkpoint()
+        part = self.plan.destination / library.TMP_DIR / f"{os.getpid()}-{next(self._parts)}.part"
+        with self._lock:
+            others = sum(self._remaining.values())
+            self._remaining[part] = file.size
+            self._data["current"] = file.path
+        failed = None
         try:
-            for file in members:
-                self._checkpoint()
-                self._check_destination(file.size)
-                part = self.plan.destination / library.TMP_DIR / f"{os.getpid()}-{next(self._parts)}.part"
-                with self._lock:
-                    self._data["current"] = file.path
-                    before = self._data["bytes_done"]
-                try:
-                    self._download(file, part)
-                    ready.append((file, part))
-                    self._failures = 0
-                except _FileError as error:
-                    self._note(file.path, error.code, error.detail)
-                    self._failures += 1
-                    if self._failures >= MAX_FAILURES_IN_A_ROW:
-                        raise ImportFailure("disconnected", error.detail) from error
-                with self._lock:
-                    self._data["bytes_done"] = before + file.size
-                    self._data["files_done"] += 1
-        except (_Cancelled, ImportFailure):
-            try:  # keep what arrived whole
-                self._finish_group(ready, anchor, index, namer)
-            except ImportFailure:
-                pass
+            self._check_destination(file.size + others)
+            self._download(file, part)
+        except _FileError as error:
+            failed = error
+        except BaseException:
+            with self._lock:
+                del self._remaining[part]
             raise
-        self._finish_group(ready, anchor, index, namer)
+        with self._lock:
+            self._data["bytes_done"] += self._remaining.pop(part)
+            self._data["files_done"] += 1
+            self._failures = self._failures + 1 if failed else 0
+            failures = self._failures
+        if failed:
+            self._note(file.path, failed.code, failed.detail)
+            if failures >= MAX_FAILURES_IN_A_ROW:
+                raise ImportFailure("disconnected", failed.detail) from failed
+            return None
+        return part
 
     def _download(self, file: MediaFile, part: Path) -> None:
         complete = False
@@ -481,7 +538,7 @@ class ImportJob:
                         out.write(chunk)
                     except OSError as error:
                         raise self._destination_failure(error) from error
-                    self._progress(len(chunk))
+                    self._progress(part, len(chunk))
                 if received != file.size:
                     raise _FileError("incomplete", f"{received} of {file.size} bytes")
                 try:
@@ -517,8 +574,9 @@ class ImportJob:
             return ImportFailure("disconnected", str(error))
         return _FileError("read_error", str(error))
 
-    def _progress(self, size: int) -> None:
+    def _progress(self, part: Path, size: int) -> None:
         with self._lock:
+            self._remaining[part] -= size
             data = self._data
             data["bytes_done"] += size
             now = time.monotonic()
@@ -554,7 +612,7 @@ class ImportJob:
                         ready.pop(0)
                     break
                 except FileExistsError:  # someone else took the name meanwhile: choose again
-                    namer = library.Namer(self.plan.destination, index)
+                    namer = library.Namer(self.plan.destination, index, self.plan.language)
                     files = [f for f, _ in ready]
         except OSError as error:
             raise self._destination_failure(error) from error

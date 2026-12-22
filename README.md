@@ -95,6 +95,8 @@ Memory cards, cameras that show up as a drive, and plain folders work too.
 - **Tells you first.** How many files, how much space and whether they fit, before you press Copy.
 - **Live Photos stay together.** The photo and its video get the same date and name.
 - **Real dates.** From inside the photo or video; if there is none, from the file name; if not, from the phone.
+  iPhone videos use the local time of the place where you recorded them.
+- **Several files at once** when the phone allows it, named and recorded one by one.
 - **English and Spanish, light and dark.**
 
 ## Where the photos end up
@@ -108,7 +110,10 @@ Pictures/Lucía's iPhone/
 ```
 
 Under **Advanced** you can sort by day or by year, put everything in one folder, keep the phone's own folders, or
-keep the original names.
+keep the original names. Files on an iPhone that are neither photos nor videos go to `_other/`.
+
+Changed your mind? **Undo the sorting by date** puts what Shotferry copied back in the folders and names it had on the
+phone, and **Sort by date again** reverses it. Files are only moved: nothing is deleted or copied twice.
 
 ## Questions
 

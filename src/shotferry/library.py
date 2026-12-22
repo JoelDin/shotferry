@@ -12,12 +12,13 @@ import unicodedata
 from datetime import datetime
 from pathlib import Path
 
-from .models import MEDIA_EXTENSIONS, MediaFile
+from .models import IMAGE_EXTENSIONS, MEDIA_EXTENSIONS, SIDECAR_EXTENSIONS, VIDEO_EXTENSIONS, MediaFile
 
 INDEX_NAME = ".shotferry-index.tsv"
 LEGACY_INDEX_NAME = ".indice-iphone.tsv"
 TMP_DIR = ".shotferry-tmp"
-UNDATED = "undated"
+UNDATED = {"en": "undated", "es": "sin-fecha"}
+OTHERS = {"en": "_other", "es": "_otros"}
 LAYOUTS = ("month", "day", "year", "flat", "original")
 
 _FORBIDDEN = re.compile(r'[<>:"/\\|?*\x00-\x1f\x7f]')
@@ -54,6 +55,15 @@ def fold(name: str) -> str:
     return unicodedata.normalize("NFC", name).casefold()
 
 
+def kind_of(name: str) -> str:
+    extension = os.path.splitext(name)[1].lower()
+    if extension in VIDEO_EXTENSIONS:
+        return "video"
+    if extension in IMAGE_EXTENSIONS:
+        return "photo"
+    return "sidecar" if extension in SIDECAR_EXTENSIONS else "other"
+
+
 def group_stem(name: str) -> str:
     """IMG_1234.HEIC, .MOV, .AAE and IMG_O1234.AAE belong together."""
     stem, extension = os.path.splitext(name)
@@ -77,7 +87,7 @@ def _clean_key(key: str) -> str:
     return re.sub(r"[\t\r\n\x00]", "_", key).encode("utf-8", "replace").decode("utf-8")
 
 
-def _canonical(key: str) -> str:
+def canonical(key: str) -> str:
     """One Android phone is `adb:<serial>`, `mtp:<serial>` or, in the old scripts, `android-<serial>`."""
     device, separator, path = key.partition("::")
     match = re.fullmatch(r"(?:adb:|mtp:|android-)(.*)", device)
@@ -91,20 +101,26 @@ def index_key(device_id: str, file: MediaFile) -> str:
     return _clean_key(f"{device_id}::{file.path}")
 
 
-def _read_index(path: Path, require_newline: bool) -> dict[str, tuple[int, str]]:
+def read_lines(path: Path, require_newline: bool = True) -> list[tuple[str, int, str]]:
+    """[(key, size, relative path)], leaving out damaged lines."""
     try:
         data = path.read_bytes()
     except FileNotFoundError:
-        return {}
+        return []
     lines = data.split(b"\n")
     if require_newline:
         lines.pop()  # empty, or a line torn by a power cut
-    entries = {}
+    entries = []
     for line in lines:
-        fields = line.decode("utf-8", "replace").rstrip("\r").split("\t")
-        if len(fields) == 3 and "\x00" not in line.decode("utf-8", "replace") and fields[1].isdigit():
-            entries[_canonical(fields[0])] = (int(fields[1]), fields[2])
+        text = line.decode("utf-8", "replace")
+        fields = text.rstrip("\r").split("\t")
+        if len(fields) == 3 and "\x00" not in text and fields[1].isdigit():
+            entries.append((fields[0], int(fields[1]), fields[2]))
     return entries
+
+
+def _read_index(path: Path, require_newline: bool) -> dict[str, tuple[int, str]]:
+    return {canonical(key): (size, relative) for key, size, relative in read_lines(path, require_newline)}
 
 
 class Index:
@@ -117,7 +133,7 @@ class Index:
 
     def lookup(self, device_id: str, file: MediaFile) -> tuple[int, str] | None:
         """(size, relative path) recorded for this device file, or None."""
-        key = _canonical(index_key(device_id, file))
+        key = canonical(index_key(device_id, file))
         if key in self.own:
             return self.own[key]
         kind, _, serial = device_id.partition(":")
@@ -130,7 +146,7 @@ class Index:
             return found if found and found[0] == file.size else None
         if kind in ("adb", "mtp"):
             folder = file.folder.replace("/", "_")
-            return self.legacy.get(_canonical(_clean_key(f"android-{serial}::{folder}/{file.name}")))
+            return self.legacy.get(canonical(_clean_key(f"android-{serial}::{folder}/{file.name}")))
         return None
 
     def paths(self) -> list[str]:
@@ -145,7 +161,7 @@ class Index:
                     self._file.write(b"\x00\n")  # marks the torn line as void
         self._file.write(f"{key}\t{size}\t{relative}\n".encode())
         self._file.flush()
-        self.own[_canonical(key)] = (size, relative)
+        self.own[canonical(key)] = (size, relative)
         self._unsynced += 1
         if self._unsynced >= 20:
             self.sync()
@@ -167,9 +183,17 @@ class Index:
 # ---------------------------------------------------------------- destination names
 
 
+def _special_folder(destination: Path, names: dict[str, str], language: str) -> str:
+    """The folder already in use there, or else one in the user's language."""
+    for name in names.values():
+        if (destination / name).is_dir():
+            return name
+    if (destination / LEGACY_INDEX_NAME).is_file():
+        language = "es"  # the old scripts only spoke Spanish
+    return names.get(language, names["en"])
+
+
 def date_folder(date: datetime | None, layout: str) -> str:
-    if date is None:
-        return UNDATED
     if layout == "month":
         return f"{date:%Y}/{date:%Y-%m}"
     if layout == "day":
@@ -180,10 +204,13 @@ def date_folder(date: datetime | None, layout: str) -> str:
 class Namer:
     """Chooses names that are free in the destination, ignoring case."""
 
-    def __init__(self, destination: str | os.PathLike, index: Index):
+    def __init__(self, destination: str | os.PathLike, index: Index, language: str = "en"):
         self.destination = Path(destination)
+        self._undated = _special_folder(self.destination, UNDATED, language)
+        self._others = _special_folder(self.destination, OTHERS, language)
         self._indexed = {fold(path) for path in index.paths()}
         self._listings: dict[str, dict[str, str]] = {}
+        self._stems: dict[str, dict[str, set[str]]] = {}  # folder -> name without extension -> names
 
     def _listing(self, folder: str) -> dict[str, str]:
         if folder not in self._listings:
@@ -192,6 +219,9 @@ class Namer:
             except OSError:
                 names = []
             self._listings[folder] = {fold(n): n for n in names}
+            stems = self._stems[folder] = {}
+            for name in self._listings[folder]:
+                stems.setdefault(os.path.splitext(name)[0], set()).add(name)
         return self._listings[folder]
 
     def existing(self, folder: str, name: str) -> Path | None:
@@ -200,6 +230,7 @@ class Namer:
 
     def reserve(self, folder: str, name: str) -> None:
         self._listing(folder)[fold(name)] = name
+        self._stems[folder].setdefault(os.path.splitext(fold(name))[0], set()).add(fold(name))
         self._indexed.add(fold(_join(folder, name)))
 
     def choose(self, files: list[MediaFile], date: datetime | None, layout: str, rename: bool,
@@ -213,8 +244,12 @@ class Namer:
             prefix = ""
             folders = ["/".join(safe_folder(f.folder)) for f in files]
         else:
+            other = kind_of(files[0].name) == "other"
             prefix = f"{date:%Y-%m-%d %H.%M.%S} " if date and rename else ""
-            folders = [date_folder(date, layout)] * len(files)
+            folders = [date_folder(date, layout) if date else self._undated] * len(files)
+            if other:
+                folders = [self._others] * len(files)
+                prefix = safe_name(files[0].folder.rpartition("/")[2] or "DCIM")[:40] + "_"
         parts = [os.path.splitext(safe_name(f.name)) for f in files]
 
         if anchor and layout != "original":
@@ -224,25 +259,33 @@ class Namer:
             if stem in copied_stem:
                 before, _, after = copied_stem.rpartition(stem)
                 names = [before + s + after + e for s, e in parts]
-                if all(self.existing(folder, n) is None for n in names):
+                paths = [self.existing(folder, n) for n in names]
+                if all(p is None or (same and same(i, p)) for i, p in enumerate(paths)):
                     for n in names:
                         self.reserve(folder, n)
                     return [_join(folder, n) for n in names]
 
         label = safe_name(files[0].folder.rsplit("/", 1)[-1] or "copy")[:40]
         number = 0
+        # a photo and a video of different moments must not end up looking like one Live Photo
+        alone = layout != "original" and kind_of(files[0].name) != "other"
         while True:
             suffix = "" if number == 0 else f" ({label})" if number == 1 else f" ({label}-{number})"
             names = [prefix + stem + suffix + extension for stem, extension in parts]
             targets = [fold(_join(folder, n)) for folder, n in zip(folders, names)]
             if len(set(targets)) == len(targets) and all(
                 self._usable(i, folders[i], n, same) for i, n in enumerate(names)
-            ):
+            ) and not (alone and self._shares_stem(folders[0], names)):
                 break
             number += 1
         for folder, n in zip(folders, names):
             self.reserve(folder, n)
         return [_join(folder, n) for folder, n in zip(folders, names)]
+
+    def _shares_stem(self, folder: str, names: list[str]) -> bool:
+        self._listing(folder)
+        own = {fold(n) for n in names}
+        return any(self._stems[folder].get(os.path.splitext(n)[0], set()) - own for n in own)
 
     def _usable(self, i: int, folder: str, name: str, same) -> bool:
         path = self.existing(folder, name)

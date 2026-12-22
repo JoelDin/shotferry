@@ -76,6 +76,7 @@ class Source(Protocol):
     Methods are synchronous and may be called from any thread."""
 
     device: Device
+    parallel: int = 1  # how many read() may run at once
 
     def scan(self, progress: Callable[[int], None], cancelled: Callable[[], bool]) -> list[MediaFile]: ...
 

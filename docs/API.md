@@ -12,6 +12,7 @@ requests to the internet). Phones are only ever read.
 | `metadata.py` | `capture_date(path, mtime) -> datetime | None`, thumbnails |
 | `library.py` | destination folder: index of what was copied, naming, drives and folder browsing |
 | `importer.py` | plan (new / already copied / conflicts) and copy job |
+| `organize.py` | undo the sorting by date, and redo it |
 | `server.py` | HTTP API, session token, one scan and one job at a time |
 | `__main__.py` | command line and the app window |
 
@@ -48,19 +49,20 @@ Sizes are bytes and dates are ISO strings (`2026-12-22T18:30:00`), local time.
 | `GET /api/import` | `{state: "idle"|"running"|"paused"|"done"|"cancelled"|"error", phase: "copy"|"finish", files_done, files_total, bytes_done, bytes_total, speed, eta, current, last_file_id, errors: [{path, code, detail}], errors_total, destination, seconds, copied, copied_bytes, error}` |
 | `POST /api/import/pause`, `/resume`, `/cancel` | `{ok: true}` |
 | `POST /api/verify` `{destination}` | `{on_device, safe, missing, missing_bytes, damaged, missing_examples: [path]}`: is everything on the scanned phone in this folder, with the right size? |
+| `POST /api/organize` `{destination, action: "undo"|"redo"}` | `{moved, missing}`; `/api/destination` also gives `undoable` and `redoable` |
 | `GET /api/history` | `{imports: [{date, device_name, device_kind, destination, files, bytes, errors, seconds}]}`, newest first |
 | `POST /api/reveal` `{path}` | opens the destination in the file manager |
 | `POST /api/quit` | stops the server |
 
 `summary`: `{files, bytes, photos, videos, photo_bytes, video_bytes, live_photos, oldest, newest,
 categories: {camera: {files, bytes}, screenshots, whatsapp, other}, months: [{month: "2026-12", files, bytes}],
-largest: [file]}`. Sidecar `.aae` files count in `files` but not in `photos` or `videos`.
+largest: [file]}`. `others` counts files that are neither photo, video nor sidecar. Sidecar `.aae` files count in `files` but not in `photos` or `videos`.
 
 `filters`: `{kinds: ["photo","video"], categories: [...], from: "2026-01-01"|null, to: "...", folders: [path]|null,
 file_ids: [id]|null}`. `folders` include their subfolders. A sidecar follows its photo. Before copying, the date is the one in the file
 name if there is one, otherwise the modification date.
 
-`options`: `{layout: "month"|"day"|"year"|"flat"|"original", rename: true}`.
+`options`: `{layout: "month"|"day"|"year"|"flat"|"original", rename: true, language: "en"|"es"}`; the language names the `undated` and `_other` folders.
 
 ## Destination folder
 
@@ -70,7 +72,11 @@ name if there is one, otherwise the modification date.
     flat:     ...
     original: DCIM/100APPLE/IMG_1234.HEIC   (never renamed)
 
-- No date: `undated/`. Live Photos (same folder, same stem) share the date of the photo and stay together;
+- No date: `undated/` (`sin-fecha/`). Neither photo nor video (iPhone only): `_other/100APPLE_name` (`_otros/`). A folder
+  that already exists in either language is used.
+- `source.parallel` files download at once in worker threads. One thread alone names, moves and indexes them.
+- Undo and redo move files and append a line with the new path; the last line of a key is the valid one.
+- Live Photos (same folder, same stem) share the date of the photo and stay together;
   `IMG_O1234.AAE` belongs to `IMG_1234`.
 - Never overwrite. If a name is taken, add ` (100APPLE)`, then ` (100APPLE-2)`...
 - Files download to `.shotferry-tmp/*.part` in the destination, are flushed, checked against the size on the

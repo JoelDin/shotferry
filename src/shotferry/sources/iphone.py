@@ -10,7 +10,7 @@ from collections.abc import Callable, Iterator
 from dataclasses import replace
 
 from ..models import Device, MediaFile, SourceError
-from .common import CHUNK, is_media, make_file
+from .common import CHUNK, make_file
 
 ROOT = "DCIM"
 AT_ONCE = 32
@@ -174,6 +174,8 @@ def _quietly(function, *args) -> None:
 
 
 class IPhoneSource:
+    parallel = 4
+
     def __init__(self, device: Device, lockdown, afc):
         self.device = device
         self._lockdown = lockdown
@@ -201,7 +203,7 @@ class IPhoneSource:
                     return
             if st["st_ifmt"] == "S_IFDIR":
                 subfolders.append(f"{folder}/{name}")
-            elif st["st_ifmt"] == "S_IFREG" and is_media(name):
+            elif st["st_ifmt"] == "S_IFREG":
                 found.append(make_file(folder, name, st["st_size"], st["st_mtime"].timestamp()))
                 if len(found) % 100 == 0:
                     progress(len(found))
@@ -210,10 +212,7 @@ class IPhoneSource:
         while pending and not cancelled():
             folder = pending.pop(0)
             names = await asyncio.wait_for(self._afc.listdir(f"/{folder}"), 120)
-            # inside DCIM/xxxAPPLE only media is worth a round trip
             wanted = [n for n in names if not n.startswith(".") and "/" not in n]
-            if folder != ROOT:
-                wanted = [n for n in wanted if is_media(n)]
             await asyncio.gather(*(look(folder, n, pending) for n in wanted))
             pending.sort()
             progress(len(found))

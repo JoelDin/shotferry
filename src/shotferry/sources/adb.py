@@ -122,6 +122,8 @@ def scan_script(volumes: list[str]) -> str:
 
 
 class AdbSource:
+    parallel = 3
+
     def __init__(self, adb: str, device: Device):
         self.device = device
         self._adb = adb

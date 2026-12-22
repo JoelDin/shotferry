@@ -261,6 +261,8 @@ def open_device(device_id: str) -> DemoSource:
 
 
 class DemoSource:
+    parallel = 4
+
     def __init__(self, device: Device):
         self.device = device
 
@@ -278,7 +280,7 @@ class DemoSource:
 
     def read(self, file: MediaFile) -> Iterator[bytes]:
         head = _content(file.ref)
-        speed = _speed()
+        speed = _speed() / self.parallel
         start = time.monotonic()
         sent = 0
         while sent < file.size:

@@ -72,7 +72,8 @@ def test_name_collision(tmp_path):
     assert copies(out) == [PREFIX + "A (B).jpg", PREFIX + "a.jpg"]
 
 
-def test_cancel_mid_file_then_resume(tmp_path):
+def test_cancel_mid_file_then_resume(tmp_path, monkeypatch):
+    monkeypatch.setattr(FakeSource, "parallel", 1)
     source, out = FakeSource(LIVE), tmp_path / "out"
     job = importer.ImportJob(source, plan_for(source, out))
     source.hook = lambda file, i: job.cancel() if file.name == "IMG_1.MOV" and i else None
@@ -112,6 +113,7 @@ def test_short_read_leaves_nothing(tmp_path):
 
 @pytest.mark.parametrize("error, code", [(OSError(errno.EIO, "gone"), "disconnected"), (None, "disk_full")])
 def test_fatal_errors(tmp_path, monkeypatch, error, code):
+    monkeypatch.setattr(FakeSource, "parallel", 1)
     source = FakeSource(LIVE)
 
     def hook(file, i):

@@ -73,33 +73,74 @@ def _exif_date(path: Path) -> datetime | None:
 def _video_date(path: Path) -> datetime | None:
     try:
         with open(path, "rb") as f:
-            return _find_mvhd(f, 0, os.fstat(f.fileno()).st_size, 0)
+            moov = next(((a, b) for kind, a, b in _boxes(f, 0, os.fstat(f.fileno()).st_size) if kind == b"moov"), None)
+            if moov is None:
+                return None
+            return _place_date(f, *moov) or _header_date(f, *moov)
     except (OSError, struct.error, OverflowError, ValueError, IndexError):
         return None
 
 
-def _find_mvhd(f, start: int, end: int, depth: int) -> datetime | None:
-    position = start
-    while position + 8 <= end:
-        f.seek(position)
+def _boxes(f, start: int, end: int):
+    """(type, start, end) of the contents of each box between two offsets."""
+    while start + 8 <= end:
+        f.seek(start)
         size, kind = struct.unpack(">I4s", f.read(8))
         header = 8
         if size == 1:
             size, header = struct.unpack(">Q", f.read(8))[0], 16
         elif size == 0:
-            size = end - position
+            size = end - start
         if size < header:
-            return None
-        if kind == b"moov" and depth == 0:
-            return _find_mvhd(f, position + header, min(position + size, end), 1)
+            return
+        yield kind, start + header, min(start + size, end)
+        start += size
+
+
+def _place_date(f, start: int, end: int) -> datetime | None:
+    """Apple's creation date: the local time of the place where the video was recorded."""
+    for kind, a, b in _boxes(f, start, end):
+        if kind != b"meta":
+            continue
+        f.seek(a + 4)
+        if f.read(4) != b"hdlr":  # MP4 has four more bytes here than QuickTime
+            a += 4
+        parts = {k: (x, y) for k, x, y in _boxes(f, a, b)}
+        if b"keys" not in parts or b"ilst" not in parts:
+            continue
+        position, limit = parts[b"keys"]
+        position += 8
+        names = []
+        while position + 8 <= limit:
+            f.seek(position)
+            size = struct.unpack(">I", f.read(4))[0]
+            if size < 8:
+                break
+            names.append(f.read(min(size, 256) - 4)[4:])
+            position += size
+        for number, x, y in _boxes(f, *parts[b"ilst"]):
+            position = int.from_bytes(number, "big") - 1
+            if not 0 <= position < len(names) or names[position] != b"com.apple.quicktime.creationdate":
+                continue
+            for inner, p, _ in _boxes(f, x, y):
+                if inner == b"data":
+                    f.seek(p + 8)
+                    text = f.read(19).decode("ascii", "replace")
+                    return valid_date(datetime.strptime(text, "%Y-%m-%dT%H:%M:%S"))
+    return None
+
+
+def _header_date(f, start: int, end: int) -> datetime | None:
+    """UTC in the file, given in the computer's local time."""
+    for kind, a, _ in _boxes(f, start, end):
         if kind == b"mvhd":
+            f.seek(a)
             version = f.read(4)[0]
             seconds = struct.unpack(">Q" if version == 1 else ">I", f.read(8 if version == 1 else 4))[0]
             if not seconds:
                 return None
             utc = datetime(1904, 1, 1, tzinfo=timezone.utc) + timedelta(seconds=seconds)
             return valid_date(utc.astimezone().replace(tzinfo=None))
-        position += size
     return None
 
 

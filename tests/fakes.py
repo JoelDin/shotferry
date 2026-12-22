@@ -6,6 +6,8 @@ STAMP = datetime(2024, 7, 15, 18, 32, 10).timestamp()
 
 
 class FakeSource:
+    parallel = 1
+
     def __init__(self, contents, device_id="iphone:FAKE-1", short=()):
         self.device = Device(device_id, "iphone", "Fake phone")
         self.contents = dict(contents)  # "folder/name" -> bytes

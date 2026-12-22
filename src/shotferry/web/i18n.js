@@ -1,5 +1,11 @@
 /* Plural entries are [one, other]; {n} is formatted for the locale. */
 const en = {
+  others_part: ['{n} is neither a photo nor a video', '{n} are neither photos nor videos'],
+  undo: 'Undo the sorting by date', undo_q: 'Undo the sorting?', undo_yes: 'Undo the sorting',
+  undo_body: ['{n} file copied by Shotferry goes back to the folder and name it had on the phone. Nothing is deleted, and you can sort it again.', '{n} files copied by Shotferry go back to the folders and names they had on the phone. Nothing is deleted, and you can sort them again.'],
+  redo: 'Sort by date again', redo_q: 'Sort them again?', redo_yes: 'Sort again',
+  redo_body: ['{n} file goes back to its place by date. Nothing is deleted.', '{n} files go back to their places by date. Nothing is deleted.'],
+  organizing: 'Moving files…', organized: ['{n} file moved.', '{n} files moved.'], organize_missing: ['{n} was not in the folder any more.', '{n} were not in the folder any more.'],
   step_phone: 'Phone', step_choose: 'Choose', step_copy: 'Copy', steps_label: 'Progress',
   history: 'Past copies', theme_auto: 'Theme: automatic', theme_light: 'Theme: light', theme_dark: 'Theme: dark', language: 'Language', quit: 'Close Shotferry',
   close: 'Close', cancel: 'Cancel', back: 'Back',
@@ -69,6 +75,12 @@ const en = {
 };
 
 const es = {
+  others_part: ['{n} no es foto ni vídeo', '{n} no son fotos ni vídeos'],
+  undo: 'Deshacer el orden por fecha', undo_q: '¿Deshacer el orden?', undo_yes: 'Deshacer el orden',
+  undo_body: ['{n} archivo copiado con Shotferry vuelve a la carpeta y el nombre que tenía en el móvil. No se borra nada y puedes ordenarlo otra vez.', '{n} archivos copiados con Shotferry vuelven a las carpetas y los nombres que tenían en el móvil. No se borra nada y puedes ordenarlos otra vez.'],
+  redo: 'Volver a ordenar por fecha', redo_q: '¿Ordenarlos otra vez?', redo_yes: 'Ordenar otra vez',
+  redo_body: ['{n} archivo vuelve a su sitio por fecha. No se borra nada.', '{n} archivos vuelven a su sitio por fecha. No se borra nada.'],
+  organizing: 'Moviendo archivos…', organized: ['{n} archivo movido.', '{n} archivos movidos.'], organize_missing: ['{n} ya no estaba en la carpeta.', '{n} ya no estaban en la carpeta.'],
   step_phone: 'Móvil', step_choose: 'Elegir', step_copy: 'Copiar', steps_label: 'Pasos',
   history: 'Copias anteriores', theme_auto: 'Tema: automático', theme_light: 'Tema: claro', theme_dark: 'Tema: oscuro', language: 'Idioma', quit: 'Cerrar Shotferry',
   close: 'Cerrar', cancel: 'Cancelar', back: 'Atrás',
