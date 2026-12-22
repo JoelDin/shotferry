@@ -108,6 +108,7 @@ export async function api(path, body) {
     });
   } catch {
     if (++failures >= 2) net.onDown();
+    else setTimeout(() => api('/api/scan').catch(() => {}), 1000);
     throw Object.assign(new Error('offline'), { code: 'offline' });
   }
   failures = 0;

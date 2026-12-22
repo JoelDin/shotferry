@@ -169,7 +169,7 @@ setInterval(() => {
 function showStopped() {
   const el = $('#stopped');
   if (!el.hidden) return;
-  el.replaceChildren(h('div', { class: 'card' }, h('img', { src: 'icon.svg', alt: '', width: 72, height: 72 }),
+  el.replaceChildren(h('div', { class: 'card' },
     h('h2', { id: 'stopped-title' }, t('stopped_title')), h('p', null, t('stopped_sub')),
     h('button', { class: 'btn', type: 'button', onclick: () => api('/api/state').catch(() => {}) }, t('retry'))));
   el.hidden = false;
