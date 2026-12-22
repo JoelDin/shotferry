@@ -53,7 +53,7 @@ shotferry
 
 **¿No tienes un móvil a mano?** `shotferry --demo` añade dos móviles de mentira llenos de fotos inventadas.
 
-Para actualizar, repite la línea de instalación con `--force`. Para quitarlo, `pipx uninstall shotferry`.
+Para actualizar, `pipx upgrade shotferry`. Para quitarlo, `pipx uninstall shotferry`.
 
 ## Conecta el móvil
 

@@ -53,7 +53,7 @@ shotferry
 
 **No phone at hand?** `shotferry --demo` adds two pretend phones full of made-up photos.
 
-To update, run the install line again with `--force`. To remove it, `pipx uninstall shotferry`.
+To update, `pipx upgrade shotferry`. To remove it, `pipx uninstall shotferry`.
 
 ## Connect your phone
 
