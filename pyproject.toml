@@ -1,0 +1,56 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "shotferry"
+dynamic = ["version"]
+description = "Bring the photos and videos on your iPhone or Android home: copy only what is new, verified and sorted by date. Windows, macOS, Linux."
+readme = "README.md"
+license = "GPL-3.0-or-later"
+license-files = ["LICENSE"]
+authors = [{name = "JoelDin"}]
+requires-python = ">=3.10"
+dependencies = [
+    "pymobiledevice3>=11.0,<12",
+    "pillow>=10.3",
+    "pillow-heif>=0.18",
+    "pywin32>=306; sys_platform == 'win32'",
+]
+keywords = ["photos", "iphone", "android", "backup", "import", "mtp"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Topic :: Multimedia :: Graphics",
+    "Topic :: System :: Archiving :: Backup",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "ruff>=0.6", "build"]
+
+[project.urls]
+Homepage = "https://github.com/JoelDin/shotferry"
+
+[project.scripts]
+shotferry = "shotferry.__main__:main"
+
+[project.gui-scripts]
+shotferry-window = "shotferry.__main__:main"
+
+[tool.setuptools.dynamic]
+version = {attr = "shotferry.__version__"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+shotferry = ["web/**/*", "assets/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+
+[tool.ruff]
+line-length = 110
