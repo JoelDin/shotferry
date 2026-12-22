@@ -143,8 +143,8 @@ default browser if not. It only answers to your computer, with a key that change
 <details>
 <summary><b>Has it been tried with real phones?</b></summary>
 
-Not yet in this version. The automatic tests run on Windows, macOS and Linux with simulated phones. The way of reading iPhones comes from
-a script that did copy real ones on Linux. If something fails with yours, please
+With an iPhone on iOS 27 from Linux, holding 77,000 photos and videos. Android phones, and any phone from Windows or macOS,
+have only been simulated in the automatic tests. If something fails with yours, please
 [open an issue](https://github.com/JoelDin/shotferry/issues) with the model and the system.
 
 </details>

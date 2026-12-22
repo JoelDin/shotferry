@@ -7,6 +7,7 @@ import concurrent.futures
 import sys
 import threading
 from collections.abc import Callable, Iterator
+from dataclasses import replace
 
 from ..models import Device, MediaFile, SourceError
 from .common import CHUNK, is_media, make_file
@@ -59,11 +60,22 @@ def _usb_devices() -> list:
     return [d for d in _run(_api()[0], timeout=5) if d.is_usb]
 
 
-def _space(lockdown) -> tuple[int | None, int | None]:
+def _open_afc(lockdown):
+    afc_class = _api()[2]
+
+    async def start():
+        service = afc_class(lockdown=lockdown)
+        await service.__aenter__()
+        return service
+
+    return _run(start, timeout=10)
+
+
+def _space(afc) -> tuple[int | None, int | None]:
+    # not lockdown's com.apple.disk_usage: iOS 27 never answers it, and giving up breaks the connection
     try:
-        usage = _run(lockdown.get_value, domain="com.apple.disk_usage", timeout=3)
-        free = usage.get("TotalDataAvailable", usage.get("AmountDataAvailable"))
-        return usage.get("TotalDiskCapacity"), free
+        info = _run(afc.get_device_info, timeout=3)
+        return int(info["FSTotalBytes"]), int(info["FSFreeBytes"])
     except Exception:  # noqa: BLE001
         return None, None
 
@@ -72,7 +84,6 @@ def _describe(lockdown, udid: str) -> Device:
     values = lockdown.all_values or {}
     paired = getattr(lockdown, "paired", True)
     version = values.get("ProductVersion")
-    capacity, free = _space(lockdown) if paired else (None, None)
     return Device(
         id=f"iphone:{udid}",
         kind="iphone",
@@ -80,9 +91,12 @@ def _describe(lockdown, udid: str) -> Device:
         detail=f"iOS {version}" if version else "",
         status="ready" if paired else "untrusted",
         connection="usb",
-        capacity=capacity,
-        free=free,
     )
+
+
+def _with_space(device: Device, afc) -> Device:
+    capacity, free = _space(afc)
+    return replace(device, capacity=capacity, free=free)
 
 
 def _error_code(error: Exception) -> str:
@@ -107,9 +121,12 @@ def detect() -> tuple[list[Device], list[str]]:
         try:
             lockdown = _run(_api()[1], serial=d.serial, autopair=False, timeout=5)
             try:
-                devices.append(_describe(lockdown, udid))
+                device = _describe(lockdown, udid)
+                if device.status == "ready":
+                    device = _measure(device, lockdown)
             finally:
-                _run(lockdown.close, timeout=2)
+                _quietly(lockdown.close)
+            devices.append(device)
         except Exception as e:  # noqa: BLE001
             code = _error_code(e)
             status = code if code in ("locked", "untrusted") else "untrusted"
@@ -117,9 +134,20 @@ def detect() -> tuple[list[Device], list[str]]:
     return devices, []
 
 
+def _measure(device: Device, lockdown) -> Device:
+    try:
+        afc = _open_afc(lockdown)
+    except Exception:  # noqa: BLE001
+        return device
+    try:
+        return _with_space(device, afc)
+    finally:
+        _quietly(afc.aclose)
+
+
 def open_device(device_id: str) -> IPhoneSource:
     udid = udid_normal(device_id.partition(":")[2])
-    _, connect, afc_class = _api()
+    connect = _api()[1]
     try:
         serial = next((d.serial for d in _usb_devices() if udid_normal(d.serial) == udid), None)
     except Exception as e:
@@ -129,14 +157,8 @@ def open_device(device_id: str) -> IPhoneSource:
     lockdown = None
     try:
         lockdown = _run(connect, serial=serial, autopair=True, pair_timeout=60, timeout=75)
-        device = _describe(lockdown, udid)
-
-        async def start():
-            service = afc_class(lockdown=lockdown)
-            await service.__aenter__()
-            return service
-
-        afc = _run(start)
+        afc = _open_afc(lockdown)
+        device = _with_space(_describe(lockdown, udid), afc)
     except Exception as e:
         if lockdown is not None:
             _quietly(lockdown.close)

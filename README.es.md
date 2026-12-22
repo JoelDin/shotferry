@@ -143,8 +143,8 @@ no, en tu navegador habitual. Solo responde a tu ordenador, con una clave que ca
 <details>
 <summary><b>¿Se ha probado con móviles reales?</b></summary>
 
-Esta versión, todavía no. Las pruebas automáticas se ejecutan en Windows, macOS y Linux con móviles simulados. La forma de leer los iPhone
-viene de un script que sí se ha usado con iPhones reales en Linux. Si algo falla con el tuyo,
+Con un iPhone con iOS 27 desde Linux, con 77.000 fotos y vídeos. Los Android, y cualquier móvil desde Windows o macOS,
+solo se han simulado en las pruebas automáticas. Si algo falla con el tuyo,
 [abre una incidencia](https://github.com/JoelDin/shotferry/issues) con el modelo y el sistema.
 
 </details>

@@ -275,3 +275,43 @@ def test_winmtp(monkeypatch):
     assert [f.path for f in files] == ["DCIM/Camera/a.jpg"]
     assert b"".join(source.read(files[0])) == b"jpeg!"
     source.close()
+
+
+def test_iphone_with_a_broken_close_is_listed_once(monkeypatch):
+    class Lockdown:
+        paired = True
+
+        def __init__(self):
+            self.all_values = {"DeviceName": "Phone", "ProductVersion": "27.2.1"}
+
+        async def get_value(self, **_):
+            raise AssertionError("iOS 27 never answers disk queries, and the connection breaks")
+
+        async def close(self):
+            raise OSError("broken")
+
+    class Afc:
+        def __init__(self, lockdown):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def get_device_info(self):
+            return {"FSTotalBytes": "1000", "FSFreeBytes": "400"}
+
+        async def aclose(self):
+            pass
+
+    class Usb:
+        serial, is_usb = "00000000-0000000000000001", True
+
+    async def list_usb():
+        return [Usb()]
+
+    async def connect(**_):
+        return Lockdown()
+
+    monkeypatch.setattr(iphone, "_api", lambda: (list_usb, connect, Afc))
+    devices, _ = iphone.detect()
+    assert [(d.name, d.status, d.capacity, d.free) for d in devices] == [("Phone", "ready", 1000, 400)]

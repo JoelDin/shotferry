@@ -47,7 +47,7 @@ function renderChrome() {
     b.title = label;
     b.setAttribute('aria-label', label);
   }
-  $('#sel-lang').value = app.settings.language || 'auto';
+  $('#sel-lang').value = document.documentElement.lang;
   $('#sel-lang').setAttribute('aria-label', t('language'));
   renderSteps();
 }
@@ -87,7 +87,7 @@ function renderPhone() {
   const none = app.devices && !app.devices.length;
   swap(view,
     h('div', { class: 'hero' }, h('h1', null, t('phone_title')), h('p', { class: 'lead' }, t('phone_sub'))),
-    app.scanError ? h('div', { class: 'note bad' }, icon('alert', 24), h('p', null, app.scanError)) : null,
+    app.scanError ? h('div', { class: 'note bad' }, icon('alert', 24), h('p', null, errorText(app.scanError))) : null,
     app.hints.map((code) => h('div', { class: 'note info' }, icon('alert', 22), h('p', null, t(`hint_${code}`)))),
     !app.devices ? h('p', { class: 'muted center' }, t('looking')) : null,
     app.devices?.length ? h('ul', { class: 'devices', id: 'devices' }, app.devices.map(deviceCard)) : null,
@@ -120,8 +120,8 @@ async function pollDevices() {
 
 async function startScan(device) {
   app.device = device;
-  app.scanError = '';
-  try { await api('/api/scan', { device_id: device.id }); } catch (e) { app.scanError = errorText(e); renderPhone(); return; }
+  app.scanError = null;
+  try { await api('/api/scan', { device_id: device.id }); } catch (e) { app.scanError = e; renderPhone(); return; }
   sessionStorage.setItem('shotferry-device', JSON.stringify(device));
   app.scan = { found: 0 };
   renderPhone();
@@ -147,7 +147,7 @@ async function watchScan() {
     choose.reset();
     show('choose');
   } else {
-    if (s.state === 'error') app.scanError = errorText({ code: s.error, detail: s.error });
+    if (s.state === 'error') app.scanError = { code: s.error, detail: s.error };
     renderPhone();
   }
 }
