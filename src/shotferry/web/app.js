@@ -161,21 +161,23 @@ async function stopScan() {
 /* Device polling while choosing a phone; otherwise a slow request that tells the server the page is alive. */
 let beat = 0;
 setInterval(() => {
+  if (quitting) return;
   beat++;
   if (app.view === 'phone' && !app.scan) { if (beat % 3 === 0) pollDevices(); if (beat % 15 === 0) api('/api/scan').catch(() => {}); }
   else if (beat % 15 === 0) api(app.view === 'copy' ? '/api/import' : '/api/scan').catch(() => {});
 }, 1000);
 
+let quitting = false;
 function showStopped() {
   const el = $('#stopped');
   if (!el.hidden) return;
   el.replaceChildren(h('div', { class: 'card' },
-    h('h2', { id: 'stopped-title' }, t('stopped_title')), h('p', null, t('stopped_sub')),
-    h('button', { class: 'btn', type: 'button', onclick: () => api('/api/state').catch(() => {}) }, t('retry'))));
+    h('h2', { id: 'stopped-title' }, t(quitting ? 'closed_title' : 'stopped_title')), h('p', null, t(quitting ? 'closed_sub' : 'stopped_sub')),
+    quitting ? null : h('button', { class: 'btn', type: 'button', onclick: () => api('/api/state').catch(() => {}) }, t('retry'))));
   el.hidden = false;
 }
 net.onDown = showStopped;
-net.onUp = () => { $('#stopped').hidden = true; };
+net.onUp = () => { if (!quitting) $('#stopped').hidden = true; };
 
 $('#btn-history').addEventListener('click', historyDialog);
 $('#btn-theme').addEventListener('click', () => {
@@ -191,7 +193,10 @@ $('#sel-lang').addEventListener('change', (e) => {
 });
 $('#btn-quit').addEventListener('click', async () => {
   if (!(await confirmDialog({ title: t('quit_q'), body: t('quit_body'), yes: t('quit'), no: t('cancel') }))) return;
-  try { await api('/api/quit', {}); showStopped(); } catch (e) { fail(e); }
+  try { await api('/api/quit', {}); } catch (e) { if (e.code !== 'offline') { fail(e); return; } }
+  quitting = true;
+  window.close();
+  setTimeout(showStopped, 300); // a tab in the user's own browser may refuse to close
 });
 
 async function boot() {
