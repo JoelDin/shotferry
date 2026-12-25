@@ -163,6 +163,8 @@ have only been simulated in the automatic tests. If something fails with yours, 
 | `--browser` | use the default browser instead of an app window |
 | `--port N`, `--no-open` | fixed port; start without opening anything |
 
+Prefer the terminal? The scripts Shotferry grew out of are in [scripts/](scripts/README.md), for Linux and Windows.
+
 ## Development
 
 ```bash

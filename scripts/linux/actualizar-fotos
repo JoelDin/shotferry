@@ -1,0 +1,621 @@
+#!/usr/bin/env python3
+"""
+actualizar-fotos: copia las fotos y vídeos de un móvil (iPhone o Android) que aún no están en la
+carpeta de destino, y los organiza por año y mes con organizar-fotos:
+
+    <destino>/2024/2024-07/2024-07-15 18.32.10 IMG_1234.HEIC
+
+Modo automático (opcional): con FOTOS_IPHONE (el UDID de tu iPhone) y FOTOS_DISCO (la etiqueta de tu
+disco) definidas en el entorno, y los dos conectados, copia a <disco>/iphone_photos sin preguntar nada.
+Si no, enseña los móviles conectados para elegir uno y pregunta dónde guardar las fotos.
+
+- En el móvil solo lee: nunca escribe ni borra nada.
+- En el destino nunca modifica, sobrescribe ni borra lo que ya hay: solo añade.
+- Cada archivo se descarga primero como "<nombre>.descargando" y solo cuando está completo y con
+  el tamaño correcto se renombra a su nombre definitivo.
+- Sabe qué fotos ya tienes por el índice <destino>/.indice-iphone.tsv, que guarda de qué móvil y
+  carpeta viene cada archivo (varios móviles pueden compartir destino sin mezclarse).
+- Android: se lee por MTP, eligiendo "Transferencia de archivos" en el móvil al enchufarlo.
+  Se copian las carpetas DCIM, Pictures, Movies y las fotos y vídeos de WhatsApp.
+
+Uso:
+    actualizar-fotos                 # automático si está configurado; si no, pregunta
+    actualizar-fotos --elegir        # preguntar siempre qué móvil y dónde guardar
+    actualizar-fotos --destino DIR   # guardar en DIR (pregunta el móvil si hay más de uno)
+    actualizar-fotos --simular       # solo dice qué descargaría, sin escribir nada
+"""
+
+import argparse
+import asyncio
+import logging
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+from pymobiledevice3.exceptions import (
+    ConnectionFailedToUsbmuxdError,
+    NotTrustedError,
+    PairingError,
+    PasswordRequiredError,
+)
+from pymobiledevice3.lockdown import create_using_usbmux
+from pymobiledevice3.services.afc import AfcService
+from pymobiledevice3.usbmux import list_devices
+
+ETIQUETA_DISCO = os.environ.get("FOTOS_DISCO", "")
+CARPETA_FOTOS = "iphone_photos"
+UDID_PRINCIPAL = os.environ.get("FOTOS_IPHONE", "")
+NUEVAS = ".nuevas"
+INDICE = ".indice-iphone.tsv"
+ORIGEN = "/DCIM"
+SUFIJO_TMP = ".descargando"
+BLOQUE = 4 * 1024 * 1024
+CONSULTAS_A_LA_VEZ = 32
+DESCARGAS_A_LA_VEZ = 4
+MARGEN_LIBRE = 2 * 1000**3
+
+CARPETAS_ANDROID = ["DCIM", "Pictures", "Movies", "Android/media/com.whatsapp/WhatsApp/Media", "WhatsApp/Media"]
+EXTENSIONES_ANDROID = {
+    ".jpg", ".jpeg", ".png", ".heic", ".heif", ".webp", ".gif", ".dng", ".avif",
+    ".mp4", ".mov", ".3gp", ".mkv", ".webm",
+}
+
+
+def fallo(mensaje):
+    print(f"\n❌ {mensaje}")
+    sys.exit(1)
+
+
+def tam(n):
+    for unidad in ("B", "KB", "MB", "GB", "TB"):
+        if n < 1000 or unidad == "TB":
+            return f"{n:.1f} {unidad}" if unidad != "B" else f"{n} B"
+        n /= 1000
+
+
+def preguntar(texto):
+    try:
+        return input(texto).strip()
+    except EOFError:
+        fallo("No puedo preguntarte nada: ejecútalo desde una terminal.")
+
+
+# ---------------------------------------------------------------- móviles
+
+
+@dataclass
+class Movil:
+    tipo: str  # "iPhone" o "Android"
+    nombre: str
+    id: str  # UDID del iPhone o "android-<número de serie>"
+    detalle: str
+    uri: str = ""  # Android: mtp://...
+
+    @property
+    def principal(self):
+        return self.id == UDID_PRINCIPAL
+
+    @property
+    def prefijo(self):
+        """Cómo se distinguen sus fotos en el índice (el iPhone principal, sin prefijo, como siempre)."""
+        return "" if self.principal else f"{self.id}::"
+
+    @property
+    def carpeta_sugerida(self):
+        return "fotos_" + re.sub(r"[^\w-]+", "_", self.nombre).strip("_")
+
+
+async def detectar_iphones():
+    try:
+        usb = [d for d in await list_devices() if d.is_usb]
+    except ConnectionFailedToUsbmuxdError:
+        return []  # usbmuxd solo funciona mientras hay un iPhone enchufado
+    moviles = []
+    for d in usb:
+        nombre, detalle = "iPhone", "desbloquéalo y pulsa Confiar"
+        try:
+            lockdown = await create_using_usbmux(serial=d.serial, autopair=False)
+            nombre = lockdown.all_values.get("DeviceName") or nombre
+            detalle = f"iOS {lockdown.all_values.get('ProductVersion', '?')}"
+            await lockdown.close()
+        except Exception:
+            pass
+        moviles.append(Movil("iPhone", nombre, d.serial, detalle))
+    return moviles
+
+
+def detectar_androids():
+    """Móviles Android en modo "Transferencia de archivos" (MTP), según el monitor de volúmenes de gvfs."""
+    r = subprocess.run(["gio", "mount", "-li"], capture_output=True, text=True)
+    moviles, nombre, es_mtp = {}, None, False
+    for linea in r.stdout.splitlines():
+        if m := re.match(r"\s*Volume\(\d+\): (.+)", linea):
+            nombre, es_mtp = m.group(1), False
+        elif "Type:" in linea:
+            es_mtp = "MTP" in linea
+        elif es_mtp and (m := re.search(r"activation_root=(mtp://([^/]+)/?)", linea)):
+            # id = "android-<número de serie>", igual que en la versión de Windows (mismo índice en el disco)
+            serie = re.sub(r"[^\w-]+", "_", m.group(2).rsplit("_", 1)[-1].lower()).strip("_")
+            moviles[m.group(2)] = Movil("Android", nombre, f"android-{serie}", "Android", m.group(1))
+    return list(moviles.values())
+
+
+async def detectar_moviles():
+    print("📱 Buscando móviles conectados...")
+    moviles = await detectar_iphones() + detectar_androids()
+    for m in moviles:
+        print(f"   • {m.nombre} ({m.tipo}, {m.detalle})")
+    if not moviles:
+        print("   (ninguno)")
+    return moviles
+
+
+def elegir_movil(moviles):
+    if not moviles:
+        fallo(
+            "No veo ningún móvil.\n"
+            "   iPhone: conéctalo por cable, desbloquéalo y pulsa \"Confiar\".\n"
+            "   Android: conéctalo, desbloquéalo y elige \"Transferencia de archivos\" en el aviso USB."
+        )
+    print("\n¿De qué móvil quieres copiar las fotos?")
+    for i, m in enumerate(moviles, 1):
+        print(f"   {i}) {m.nombre} ({m.tipo})")
+    while True:
+        r = preguntar(f"Elige [1-{len(moviles)}] (Enter = 1): ") or "1"
+        if r.isdigit() and 1 <= int(r) <= len(moviles):
+            return moviles[int(r) - 1]
+
+
+# ---------------------------------------------------------------- destino
+
+
+def montaje_disco_principal():
+    """Punto de montaje del disco principal (montándolo si hace falta) o None si no está enchufado."""
+    if not ETIQUETA_DISCO:
+        return None
+    dispositivo = Path("/dev/disk/by-label") / ETIQUETA_DISCO
+    if not dispositivo.exists():
+        return None
+    dispositivo = str(dispositivo.resolve())
+
+    def punto_de_montaje():
+        r = subprocess.run(["findmnt", "-n", "-o", "TARGET", "-S", dispositivo], capture_output=True, text=True)
+        return r.stdout.strip().splitlines()[0] if r.stdout.strip() else None
+
+    if not punto_de_montaje():
+        subprocess.run(["udisksctl", "mount", "-b", dispositivo], capture_output=True)
+    return punto_de_montaje()
+
+
+def comprobar_disco(montaje, simular):
+    print("💾 Comprobando el disco duro...")
+    if os.statvfs(montaje).f_flag & os.ST_RDONLY:
+        fallo("El disco está montado en solo lectura. Puede tener errores: compruébalo antes de seguir.")
+
+    destino = Path(montaje) / CARPETA_FOTOS
+    if not destino.is_dir():
+        fallo(f"No existe la carpeta {destino}. No escribo en ningún otro sitio por seguridad.")
+
+    if not simular:
+        prueba = Path(montaje) / ".prueba-escritura-actualizar-fotos"
+        try:
+            prueba.write_bytes(b"ok")
+            prueba.unlink()
+        except OSError as e:
+            fallo(f"No se puede escribir en el disco: {e}")
+    elif not os.access(destino, os.W_OK):
+        fallo("No tengo permiso de escritura en la carpeta de fotos.")
+
+    libre = shutil.disk_usage(montaje).free
+    print(f"   ✅ {ETIQUETA_DISCO} montado en {montaje} — {tam(libre)} libres")
+    return destino
+
+
+def comprobar_destino(destino, simular):
+    """Comprobaciones para una carpeta de destino cualquiera."""
+    print(f"💾 Comprobando la carpeta de destino {destino}...")
+    if not destino.parent.is_dir():
+        fallo(f"No existe {destino.parent}. ¿Está enchufado y montado el disco?")
+    if destino.exists() and not destino.is_dir():
+        fallo(f"{destino} existe y no es una carpeta.")
+    if not simular:
+        destino.mkdir(exist_ok=True)
+        prueba = destino / ".prueba-escritura-actualizar-fotos"
+        try:
+            prueba.write_bytes(b"ok")
+            prueba.unlink()
+        except OSError as e:
+            fallo(f"No se puede escribir en {destino}: {e}")
+    libre = shutil.disk_usage(destino if destino.exists() else destino.parent).free
+    print(f"   ✅ {tam(libre)} libres")
+    return destino
+
+
+def carpeta_imagenes():
+    r = subprocess.run(["xdg-user-dir", "PICTURES"], capture_output=True, text=True)
+    ruta = Path(r.stdout.strip()) if r.returncode == 0 and r.stdout.strip() else Path.home() / "Imágenes"
+    return ruta if ruta.is_dir() and ruta != Path.home() else Path.home()
+
+
+def elegir_destino(movil):
+    opciones = []
+    discos = Path("/run/media") / os.environ.get("USER", "")
+    for disco in sorted(discos.iterdir()) if discos.is_dir() else []:
+        if not disco.is_dir() or not os.access(disco, os.W_OK):
+            continue
+        carpeta = CARPETA_FOTOS if movil.principal and disco.name == ETIQUETA_DISCO else movil.carpeta_sugerida
+        libre = shutil.disk_usage(disco).free
+        opciones.append((f"Disco externo {disco.name} ({tam(libre)} libres)", disco / carpeta))
+    portatil = carpeta_imagenes()
+    opciones.append((f"Este portátil ({tam(shutil.disk_usage(portatil).free)} libres)", portatil / movil.carpeta_sugerida))
+    opciones.append(("Otra carpeta (escribir la ruta)", None))
+
+    print("\n¿Dónde quieres guardar las fotos?")
+    for i, (texto, ruta) in enumerate(opciones, 1):
+        print(f"   {i}) {texto}" + (f"\n      → {ruta}" if ruta else ""))
+    while True:
+        r = preguntar(f"Elige [1-{len(opciones)}]: ")
+        if r.isdigit() and 1 <= int(r) <= len(opciones):
+            break
+    ruta = opciones[int(r) - 1][1]
+    while ruta is None:
+        escrita = preguntar("Escribe la carpeta (se creará si no existe): ")
+        ruta = Path(escrita).expanduser() if escrita else None
+    ruta = ruta.resolve()
+
+    if (ruta / INDICE).exists():
+        print(f"ℹ️  {ruta} ya tiene fotos copiadas: solo se añadirá lo que falte.")
+    elif ruta.is_dir() and any(ruta.iterdir()):
+        print(f"⚠️  {ruta} no está vacía. Las fotos se añadirán dentro, sin tocar lo que ya hay.")
+        if not preguntar("¿Continuar? [s/N] ").lower().startswith("s"):
+            fallo("Cancelado.")
+    return ruta
+
+
+def indice_local(raiz, movil, staging, simular):
+    """{(carpeta, nombre): tamaño} de lo que ya hay en el destino de este móvil, con sus nombres originales.
+
+    Lo saca del índice de organizar-fotos y de lo que esté sin organizar. Limpia descargas cortadas."""
+    local = {}
+    restos = 0
+    if (raiz / INDICE).exists():
+        for linea in (raiz / INDICE).read_text(encoding="utf-8").splitlines():
+            origen = linea.split("\t")[0]
+            tamano = int(linea.split("\t")[1])
+            if movil.prefijo:
+                if not origen.startswith(movil.prefijo):
+                    continue
+                origen = origen[len(movil.prefijo) :]
+            elif "::" in origen:
+                continue  # es de otro móvil
+            if "/" in origen:
+                local[tuple(origen.split("/", 1))] = tamano
+    sin_organizar = [staging] + ([raiz / "DCIM"] if movil.principal else [])
+    for carpeta_base in sin_organizar:
+        if not carpeta_base.is_dir():
+            continue
+        for carpeta in os.scandir(carpeta_base):
+            if not carpeta.is_dir():
+                continue
+            for f in os.scandir(carpeta.path):
+                if not f.is_file():
+                    continue
+                if f.name.endswith(SUFIJO_TMP):
+                    restos += 1
+                    if not simular:
+                        os.unlink(f.path)
+                    continue
+                local[(carpeta.name, f.name)] = f.stat().st_size
+    if restos:
+        print(f"   🧹 {restos} descargas a medias de una vez anterior {'(se borrarían)' if simular else 'borradas'}")
+    print(f"   📁 {len(local)} archivos de este móvil ya copiados")
+    return local
+
+
+# ---------------------------------------------------------------- iPhone
+
+
+def velocidad_usb_iphone():
+    for d in Path("/sys/bus/usb/devices").iterdir():
+        try:
+            if (d / "idVendor").read_text().strip() == "05ac" and "iPhone" in (d / "product").read_text():
+                return int((d / "speed").read_text())
+        except (OSError, ValueError):
+            continue
+    return None
+
+
+async def conectar_iphone(movil):
+    print(f"\n📱 Conectando con {movil.nombre}...")
+    try:
+        lockdown = await create_using_usbmux(serial=movil.id, autopair=True, pair_timeout=60)
+    except (NotTrustedError, PasswordRequiredError, PairingError):
+        fallo('El iPhone no confía en este ordenador. Desbloquéalo, pulsa "Confiar" y vuelve a probar.')
+    info = lockdown.short_info
+    print(f"   ✅ {info.get('DeviceName')} (iOS {info.get('ProductVersion')})")
+    velocidad = velocidad_usb_iphone()
+    if velocidad is not None and velocidad < 5000:
+        print(f"   ⚠️  El iPhone va a {velocidad} Mbps (USB 2.0). Funcionará, pero lento:")
+        print("      prueba a dar la vuelta al cable o a usar un puerto USB-C más rápido.")
+    elif velocidad:
+        print(f"   ⚡ Conectado a {velocidad // 1000} Gbps")
+    return lockdown
+
+
+async def indice_iphone(afc):
+    """{(carpeta, nombre): (tamaño, fecha)} de todos los archivos de /DCIM del iPhone."""
+    carpetas = []
+    for nombre in sorted(await afc.listdir(ORIGEN)):
+        if nombre.startswith(".") or "/" in nombre:
+            continue
+        if (await afc.stat(f"{ORIGEN}/{nombre}"))["st_ifmt"] == "S_IFDIR":
+            carpetas.append(nombre)
+
+    rutas = []
+    for carpeta in carpetas:
+        for nombre in await afc.listdir(f"{ORIGEN}/{carpeta}"):
+            if nombre.startswith(".") or "/" in nombre or nombre.endswith(SUFIJO_TMP):
+                continue
+            rutas.append((carpeta, nombre))
+
+    remoto = {}
+    hechos = 0
+    limite = asyncio.Semaphore(CONSULTAS_A_LA_VEZ)
+
+    async def consultar(clave):
+        nonlocal hechos
+        async with limite:
+            st = await afc.stat(f"{ORIGEN}/{clave[0]}/{clave[1]}")
+        if st["st_ifmt"] == "S_IFREG":
+            remoto[clave] = (st["st_size"], st["st_mtime"].timestamp())
+        hechos += 1
+        if hechos % 500 == 0 or hechos == len(rutas):
+            print(f"\r   🔎 Analizando el iPhone: {hechos}/{len(rutas)}", end="", flush=True)
+
+    await asyncio.gather(*(consultar(c) for c in rutas))
+    print()
+    return remoto
+
+
+# ---------------------------------------------------------------- Android
+
+
+def montar_android(movil):
+    print(f"\n📱 Conectando con {movil.nombre}...")
+    subprocess.run(["gio", "mount", movil.uri], capture_output=True)  # si ya está montado, no pasa nada
+    host = re.match(r"mtp://([^/]+)", movil.uri).group(1)
+    base = Path(f"/run/user/{os.getuid()}/gvfs/mtp:host={host}")
+    almacenes = sorted(p for p in base.iterdir() if p.is_dir()) if base.is_dir() else []
+    if not almacenes:
+        fallo(
+            "No puedo ver los archivos del Android. Desbloquéalo y, en el aviso USB, elige\n"
+            "   \"Transferencia de archivos\". Después vuelve a probar."
+        )
+    print(f"   ✅ Almacenamiento: {', '.join(a.name for a in almacenes)}")
+    return almacenes
+
+
+def indice_android(almacenes):
+    """{(carpeta, nombre): (tamaño, fecha, ruta)} de las fotos y vídeos del Android.
+
+    'carpeta' es la ruta dentro del móvil con '_' en vez de '/', p. ej. DCIM_Camera."""
+    remoto = {}
+    for n, almacen in enumerate(almacenes):
+        prefijo_almacen = "" if n == 0 else re.sub(r"[^\w-]+", "_", almacen.name) + "_"
+        for raiz_relativa in CARPETAS_ANDROID:
+            raiz = almacen / raiz_relativa
+            if not raiz.is_dir():
+                continue
+            for actual, dirs, archivos in os.walk(raiz):
+                dirs[:] = sorted(d for d in dirs if not d.startswith("."))  # .thumbnails, .Statuses...
+                carpeta = prefijo_almacen + str(Path(actual).relative_to(almacen)).replace("/", "_")
+                for nombre in archivos:
+                    if nombre.startswith(".") or Path(nombre).suffix.lower() not in EXTENSIONES_ANDROID:
+                        continue  # .trashed-..., .pending-..., archivos que no son fotos ni vídeos
+                    ruta = Path(actual) / nombre
+                    try:
+                        st = ruta.stat()
+                    except OSError:
+                        continue
+                    remoto[(carpeta, nombre)] = (st.st_size, st.st_mtime, ruta)
+                print(f"\r   🔎 Analizando el móvil: {len(remoto)} archivos", end="", flush=True)
+    print()
+    return remoto
+
+
+def descargar_android(clave, tamano, fecha, ruta, destino, progreso):
+    carpeta, nombre = clave
+    final = destino / carpeta / nombre
+    tmp = final.with_name(nombre + SUFIJO_TMP)
+    final.parent.mkdir(exist_ok=True)
+    try:
+        with open(ruta, "rb") as origen, open(tmp, "xb") as f:
+            while trozo := origen.read(BLOQUE):
+                f.write(trozo)
+                progreso.avanzar(len(trozo))
+            f.flush()
+            os.fsync(f.fileno())
+        if tmp.stat().st_size != tamano:
+            raise OSError(f"tamaño recibido {tmp.stat().st_size}, esperado {tamano}")
+        os.utime(tmp, (time.time(), fecha))
+        if final.exists():
+            raise FileExistsError("ya existe en el destino; no lo toco")
+        os.rename(tmp, final)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+# ---------------------------------------------------------------- descarga
+
+
+class Progreso:
+    def __init__(self, archivos, total):
+        self.archivos, self.total = archivos, total
+        self.hechos = self.bytes = 0
+        self.inicio = time.monotonic()
+
+    def avanzar(self, n):
+        self.bytes += n
+        segundos = max(time.monotonic() - self.inicio, 0.001)
+        print(
+            f"\r   ⬇️  {self.hechos}/{self.archivos} archivos — {tam(self.bytes)} de {tam(self.total)}"
+            f" — {self.bytes / segundos / 1e6:.0f} MB/s   ",
+            end="",
+            flush=True,
+        )
+
+
+async def descargar_iphone(afc, clave, tamano, fecha, destino, progreso):
+    carpeta, nombre = clave
+    final = destino / carpeta / nombre
+    tmp = final.with_name(nombre + SUFIJO_TMP)
+    final.parent.mkdir(exist_ok=True)
+    handle = await afc.fopen(f"{ORIGEN}/{carpeta}/{nombre}")
+    try:
+        with open(tmp, "xb") as f:
+            restante = tamano
+            while restante > 0:
+                trozo = await afc.fread(handle, min(BLOQUE, restante))
+                if not trozo:
+                    break
+                f.write(trozo)
+                restante -= len(trozo)
+                progreso.avanzar(len(trozo))
+            f.flush()
+            os.fsync(f.fileno())
+        if tmp.stat().st_size != tamano:
+            raise OSError(f"tamaño recibido {tmp.stat().st_size}, esperado {tamano}")
+        os.utime(tmp, (time.time(), fecha))
+        if final.exists():
+            raise FileExistsError("ya existe en el destino; no lo toco")
+        os.rename(tmp, final)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+    finally:
+        await afc.fclose(handle)
+
+
+def comparar(remoto, local, raiz, simular):
+    """Muestra el resumen y devuelve la lista de archivos a descargar (o None si no hay que descargar)."""
+    nuevos = sorted(c for c in remoto if c not in local)
+    distintos = sorted(c for c in remoto if c in local and local[c] != remoto[c][0])
+    print(f"\n📊 En el móvil: {len(remoto)} archivos")
+    print(f"   Ya copiados: {len(remoto) - len(nuevos) - len(distintos)}")
+    print(f"   Nuevos: {len(nuevos)}")
+    if distintos:
+        print(f"   ⚠️  Con tamaño distinto en el destino (posible copia incompleta): {len(distintos)}")
+        for c in distintos[:10]:
+            print(f"      {c[0]}/{c[1]}  destino {tam(local[c])} / móvil {tam(remoto[c][0])}")
+        if len(distintos) > 10:
+            print(f"      ... y {len(distintos) - 10} más")
+        print("      No los toco.")
+    if not nuevos:
+        print("\n✅ Todo al día, no hay nada nuevo que descargar.")
+        return None
+
+    total = sum(remoto[c][0] for c in nuevos)
+    libre = shutil.disk_usage(raiz if raiz.exists() else raiz.parent).free
+    print(f"   A descargar: {len(nuevos)} archivos, {tam(total)} (libre: {tam(libre)})")
+    if total + MARGEN_LIBRE > libre:
+        fallo("No hay espacio suficiente en el destino.")
+    if simular:
+        print("\n(Modo simulación: no he descargado ni cambiado nada.)")
+        return None
+    print()
+    return nuevos
+
+
+async def principal(args):
+    moviles = await detectar_moviles()
+    montaje = None if (args.destino or args.elegir) else montaje_disco_principal()
+    movil_principal = next((m for m in moviles if m.principal), None)
+
+    if movil_principal and montaje:
+        print(f"\n🤖 Modo automático: {movil_principal.nombre} → {ETIQUETA_DISCO}/{CARPETA_FOTOS}")
+        movil = movil_principal
+        raiz = comprobar_disco(montaje, args.simular)
+    else:
+        movil = moviles[0] if args.destino and len(moviles) == 1 else elegir_movil(moviles)
+        raiz = comprobar_destino((args.destino or elegir_destino(movil)).resolve(), args.simular)
+
+    staging = raiz / (NUEVAS if movil.principal else f"{NUEVAS}-{re.sub(r'[^\w-]+', '_', movil.id)}")
+    local = indice_local(raiz, movil, staging, args.simular)
+    errores = []
+
+    if movil.tipo == "iPhone":
+        async with await conectar_iphone(movil) as lockdown:
+            async with AfcService(lockdown=lockdown) as afc:
+                remoto = await indice_iphone(afc)
+                pendientes = comparar(remoto, local, raiz, args.simular)
+                if not pendientes:
+                    return 0
+                staging.mkdir(exist_ok=True)
+                progreso = Progreso(len(pendientes), sum(remoto[c][0] for c in pendientes))
+                limite = asyncio.Semaphore(DESCARGAS_A_LA_VEZ)
+
+                async def una(clave):
+                    async with limite:
+                        try:
+                            await descargar_iphone(afc, clave, *remoto[clave], staging, progreso)
+                        except Exception as e:
+                            errores.append((clave, e))
+                        progreso.hechos += 1
+                        progreso.avanzar(0)
+
+                await asyncio.gather(*(una(c) for c in pendientes))
+                print()
+    else:
+        remoto = indice_android(montar_android(movil))
+        pendientes = comparar(remoto, local, raiz, args.simular)
+        if not pendientes:
+            return 0
+        staging.mkdir(exist_ok=True)
+        progreso = Progreso(len(pendientes), sum(remoto[c][0] for c in pendientes))
+        for clave in pendientes:
+            try:
+                descargar_android(clave, *remoto[clave], staging, progreso)
+            except Exception as e:
+                errores.append((clave, e))
+            progreso.hechos += 1
+            progreso.avanzar(0)
+        print()
+
+    copiados = len(pendientes) - len(errores)
+    print(f"\n✅ Copiados {copiados} archivos nuevos ({tam(progreso.bytes)}).")
+    if copiados:
+        print("\n🗂️  Organizándolos por año y mes...", flush=True)
+        subprocess.run(
+            [str(Path(__file__).with_name("organizar-fotos")), "--raiz", str(raiz), "--origen", str(staging),
+             "--prefijo", movil.prefijo]
+        )
+    if errores:
+        print(f"⚠️  {len(errores)} archivos no se pudieron copiar (vuelve a ejecutar para reintentarlos):")
+        for (carpeta, nombre), e in errores[:20]:
+            print(f"   {carpeta}/{nombre}: {e}")
+        return 1
+    return 0
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Copia las fotos y vídeos nuevos de un móvil, organizados por año y mes.")
+    parser.add_argument("--simular", action="store_true", help="solo muestra qué descargaría, sin escribir nada")
+    parser.add_argument("--elegir", action="store_true", help="preguntar siempre qué móvil y dónde guardar")
+    parser.add_argument("--destino", type=Path, help="carpeta donde guardar las fotos")
+    args = parser.parse_args()
+    logging.disable(logging.WARNING)
+    try:
+        sys.exit(asyncio.run(principal(args)))
+    except KeyboardInterrupt:
+        print("\n\n⏹️  Cancelado. Lo ya copiado está bien; lo que quedó a medias se limpia la próxima vez.")
+        sys.exit(130)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,136 @@
+﻿FOTOS DEL MÓVIL — VERSIÓN WINDOWS
+=================================
+
+Copia las fotos y vídeos de un iPhone o de un Android al ordenador o a un disco externo,
+organizadas por año y mes, con la fecha y la hora delante del nombre:
+
+    E:\iphone_photos\2024\2024-07\2024-07-15 18.32.10 IMG_1234.HEIC
+
+Funciona igual que "actualizar-fotos" en el portátil con Linux: la primera vez lo copia todo
+y las siguientes veces solo las fotos nuevas. Las dos versiones usan el mismo índice, así que
+puedes actualizar el mismo disco desde Windows o desde Linux indistintamente.
+
+
+QUÉ HAY EN ESTA CARPETA
+-----------------------
+  instalar.bat                  Instala lo necesario (solo la primera vez).
+  actualizar-fotos.bat          EL QUE SE USA NORMALMENTE (doble clic).
+  elegir-movil-y-destino.bat    Igual, pero siempre pregunta qué móvil y dónde guardar.
+  simular.bat                   Solo dice qué copiaría, sin copiar ni cambiar nada.
+  actualizar_fotos.py           El programa.
+  organizar_fotos.py            La parte que ordena por año y mes (la usa el anterior).
+  LEEME.txt                     Este archivo.
+
+La carpeta entera se puede mover a donde quieras (los archivos tienen que ir juntos).
+
+
+INSTALACIÓN (una sola vez por ordenador)
+----------------------------------------
+1. Instala Python 3.12 o superior desde https://www.python.org/downloads/
+   IMPORTANTE: en la primera pantalla marca "Add python.exe to PATH".
+2. Solo para iPhone: instala la app "Dispositivos Apple" (Apple Devices) desde la Microsoft
+   Store, o iTunes. Pone el "servicio de Apple" que permite hablar con el iPhone por cable.
+   Para Android no hace falta nada.
+3. Doble clic en instalar.bat. Descarga e instala:
+     - pymobiledevice3: para leer las fotos del iPhone
+     - pywin32: para leer el Android a través de Windows
+     - Pillow y pillow-heif: para leer la fecha de las fotos (también las HEIC del iPhone)
+
+
+USO
+---
+1. Conecta el móvil por cable y desbloquéalo.
+     iPhone:  la primera vez sale "¿Confiar en este ordenador?" → Confiar y pon el código.
+     Android: en el aviso USB elige "Transferencia de archivos" (o "Transferir archivos / MTP").
+2. Si quieres guardarlas en el disco externo, enchúfalo también.
+3. Doble clic en actualizar-fotos.bat.
+
+Qué pasa entonces:
+  - Si has configurado tu iPhone y tu disco (variables FOTOS_IPHONE con su UDID y FOTOS_DISCO con
+    la etiqueta del disco) y están conectados → MODO AUTOMÁTICO: copia lo nuevo a
+    <disco>\iphone_photos sin preguntar nada.
+  - Si no → enseña los móviles conectados (con su nombre, p. ej. "iPhone de Ana" o "Galaxy S23"),
+    eliges uno, y luego eliges dónde guardar:
+        · un disco externo (carpeta fotos_<nombre del móvil>)
+        · este ordenador (Imágenes\fotos_<nombre del móvil>)
+        · otra carpeta, escribiendo la ruta
+    Si la carpeta ya tiene fotos de ese móvil, solo añade las que faltan.
+
+Al final dice cuántos archivos ha copiado y los ordena por año y mes.
+Si se corta (cable, Ctrl+C, apagón...), vuelve a ejecutarlo: sigue donde lo dejó.
+
+
+DESDE LA VENTANA DE COMANDOS (opcional)
+---------------------------------------
+Abre la carpeta, escribe "cmd" en la barra de direcciones del Explorador y Enter:
+
+  py actualizar_fotos.py                     automático o preguntas (como el doble clic)
+  py actualizar_fotos.py --elegir            pregunta siempre móvil y destino
+  py actualizar_fotos.py --destino D:\Fotos  guarda en esa carpeta
+  py actualizar_fotos.py --simular           solo enseña qué haría
+
+Deshacer la organización por año y mes (devuelve todo a carpetas tipo 100APPLE dentro de DCIM):
+  py organizar_fotos.py --raiz E:\iphone_photos --deshacer
+
+
+SEGURIDAD
+---------
+  - En el móvil SOLO LEE. Nunca borra ni cambia nada del móvil.
+  - En el destino nunca sobrescribe ni borra fotos que ya estén: solo añade.
+  - Cada archivo se copia primero como "<nombre>.descargando" y solo cuando ha llegado entero
+    y con el tamaño correcto se le pone su nombre. Nunca quedan fotos a medias.
+  - Comprueba antes que hay espacio suficiente (y deja 2 GB de margen).
+  - Usa "Quitar hardware de forma segura" antes de desenchufar el disco.
+
+
+QUÉ COPIA
+---------
+  iPhone:  todo lo de la carpeta DCIM: fotos (HEIC/JPG/PNG), vídeos (MOV/MP4), Live Photos y
+           ediciones (AAE), en calidad original.
+           Si en el iPhone tienes activado "Optimizar almacenamiento", las fotos que solo están
+           en iCloud no están en el móvil y no se pueden copiar por cable.
+  Android: fotos y vídeos de DCIM, Pictures, Movies y de WhatsApp.
+
+
+CÓMO DECIDE LA FECHA
+--------------------
+  1. La fecha de dentro del archivo (EXIF de la foto o cabecera del vídeo).
+     En las Live Photos la foto y el vídeo reciben la misma, así que quedan juntos.
+  2. Si no tiene, la escrita en el nombre (p. ej. IMG_20240101_120500.jpg de Android).
+  3. Si tampoco, la fecha del archivo en el móvil.
+  4. Si nada sirve → carpeta "sin-fecha".
+  Si dos archivos acabarían con el mismo nombre, añade la carpeta del móvil al nombre,
+  p. ej. "2024-07-15 18.32.10 IMG_1234 (105APPLE).HEIC".
+
+
+ARCHIVOS OCULTOS EN LA CARPETA DE DESTINO (no borrar)
+-----------------------------------------------------
+  .indice-iphone.tsv   Lista de todo lo copiado: de qué móvil y carpeta vino cada foto y dónde
+                       está ahora. Es lo que permite copiar solo lo nuevo. Si lo borras, la
+                       próxima vez volvería a copiarlo todo (con nombres repetidos).
+  .nuevas...           Carpeta temporal mientras se copia; desaparece al terminar.
+
+
+PROBLEMAS FRECUENTES
+--------------------
+  "No encuentro Python" / "py no se reconoce"
+      → Reinstala Python marcando "Add python.exe to PATH".
+  "No puedo buscar iPhones: instala la app Dispositivos Apple..."
+      → Falta el servicio de Apple: instala "Dispositivos Apple" o iTunes y reinicia.
+  "El iPhone no confía en este ordenador"
+      → Desbloquéalo, pulsa Confiar, pon el código y vuelve a ejecutarlo.
+  El Android no aparece
+      → Desbloquéalo y elige "Transferencia de archivos" en el aviso USB. Debe verse en
+        "Este equipo" en el Explorador. Prueba otro cable (algunos solo cargan).
+  Android lento
+      → Windows copia por MTP más despacio que el iPhone; la primera copia completa puede
+        tardar horas. Las siguientes solo copian lo nuevo.
+  Los emojis salen como cuadraditos
+      → Es solo estético. Se ven bien si abres el .bat con "Terminal de Windows".
+
+
+NOTA
+----
+Esta versión se ha escrito y probado en Linux (la parte de organizar y leer fechas); la
+conexión con el móvil en Windows no se ha podido probar en un Windows real. La primera vez
+úsala con simular.bat para ver qué haría antes de copiar nada.

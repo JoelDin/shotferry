@@ -1,0 +1,299 @@
+#!/usr/bin/env python3
+"""
+organizar-fotos: mueve las fotos y vídeos de las carpetas del iPhone (100APPLE, 131IMPRT...)
+a carpetas por año y mes, con la fecha y hora delante del nombre:
+
+    iphone_photos/2024/2024-07/2024-07-15 18.32.10 IMG_1234.HEIC
+
+- Solo MUEVE archivos dentro del mismo disco: no copia, no modifica y no borra ninguna foto.
+- Nunca sobrescribe: si el nombre de destino ya existe, añade la carpeta original al nombre.
+- La foto y el vídeo de cada Live Photo reciben la misma fecha, así que quedan juntos.
+- Fecha: la de dentro del archivo (EXIF / QuickTime); si no tiene, la escrita en el nombre
+  (como IMG_20240101_120500.jpg en Android); si tampoco, la que tenía el archivo en el móvil.
+  Fechas imposibles (como el año 2098) se descartan igual que si no hubiera fecha.
+- Antes de mover nada guarda el plan en iphone_photos/.indice-iphone.tsv
+  (origen en el iPhone, tamaño, destino). Ese índice sirve para:
+    · que actualizar-fotos sepa qué fotos ya tienes,
+    · continuar si se corta a medias (basta con volver a ejecutarlo),
+    · deshacerlo todo con --deshacer.
+
+Uso:
+    organizar-fotos --raiz DIR --simular     # enseña qué haría, sin mover nada
+    organizar-fotos --raiz DIR               # lo hace
+    organizar-fotos --raiz DIR --deshacer    # devuelve cada archivo a su carpeta original
+    organizar-fotos --raiz DIR --origen DIR2 # organiza DIR2, con estructura <carpeta>/<archivo>
+"""
+
+import argparse
+import datetime as dt
+import json
+import os
+import re
+import subprocess
+import sys
+from collections import Counter, defaultdict
+from pathlib import Path
+
+RAIZ = INDICE = None  # se fijan en main() con --raiz
+OTROS = "_otros"
+SIN_FECHA = "sin-fecha"
+
+IMAGENES = {".heic", ".heif", ".jpg", ".jpeg", ".png", ".avif", ".dng", ".gif", ".webp", ".tif", ".tiff"}
+VIDEOS = {".mov", ".mp4", ".m4v", ".3gp", ".mkv", ".webm"}
+MEDIOS = IMAGENES | VIDEOS | {".aae"}
+ETIQUETAS = ["DateTimeOriginal", "CreationDate", "CreateDate"]
+ANIO_MIN = 1995
+LOTE = 2000
+
+
+def fallo(mensaje):
+    print(f"\n❌ {mensaje}")
+    sys.exit(1)
+
+
+def leer_indice():
+    """{origen: (tamaño, destino)} con origen = 'carpeta/nombre' tal como estaba en el iPhone."""
+    indice = {}
+    if INDICE.exists():
+        for linea in INDICE.read_text(encoding="utf-8").splitlines():
+            origen, tamano, destino = linea.split("\t")
+            indice[origen] = (int(tamano), destino)
+    return indice
+
+
+def anadir_al_indice(filas):
+    with open(INDICE, "a", encoding="utf-8") as f:
+        for origen, tamano, destino in filas:
+            f.write(f"{origen}\t{tamano}\t{destino}\n")
+        f.flush()
+        os.fsync(f.fileno())
+
+
+def fecha_valida(texto):
+    try:
+        fecha = dt.datetime.strptime(texto[:19], "%Y:%m:%d %H:%M:%S")
+    except (TypeError, ValueError):
+        return None
+    if not ANIO_MIN <= fecha.year <= dt.datetime.now().year:
+        return None
+    return fecha
+
+
+def fecha_del_nombre(nombre):
+    """Fecha escrita en el nombre, como hacen los Android: IMG_20240101_120500.jpg,
+    Screenshot_20250203-102030.png, IMG-20250301-WA0001.jpg (solo día: a las 00.00.00)."""
+    if m := re.search(r"(?<!\d)(\d{4})(\d{2})(\d{2})[_-]?(\d{2})(\d{2})(\d{2})(?:\d{3})?(?!\d)", nombre):
+        texto = "{}:{}:{} {}:{}:{}".format(*m.groups())  # también PXL_20231224_183015123 (con milésimas)
+    elif m := re.search(r"(?<!\d)(\d{4})-(\d{2})-(\d{2})[ _-](\d{2})[-.](\d{2})[-.](\d{2})(?!\d)", nombre):
+        texto = "{}:{}:{} {}:{}:{}".format(*m.groups())  # Screenshot_2025-02-03-10-20-30
+    elif m := re.search(r"(?<!\d)(\d{4})-?(\d{2})-?(\d{2})(?!\d)", nombre):
+        texto = "{}:{}:{} 00:00:00".format(*m.groups())
+    else:
+        return None
+    return fecha_valida(texto)
+
+
+def leer_fechas(rutas):
+    """{ruta: fecha o None} leyendo los metadatos con exiftool, por lotes."""
+    fechas = {}
+    for i in range(0, len(rutas), LOTE):
+        lote = rutas[i : i + LOTE]
+        r = subprocess.run(
+            ["exiftool", "-j", "-fast2", "-q", "-q", "-api", "QuickTimeUTC=1", "-charset", "filename=utf8",
+             *[f"-{e}" for e in ETIQUETAS], "-@", "-"],
+            input="\n".join(str(p) for p in lote), capture_output=True, text=True,
+        )
+        for dato in json.loads(r.stdout or "[]"):
+            fechas[dato["SourceFile"]] = next(
+                (f for e in ETIQUETAS if (f := fecha_valida(str(dato.get(e, "")))) is not None), None
+            )
+        print(f"\r   📅 Leyendo fechas: {min(i + LOTE, len(rutas))}/{len(rutas)}", end="", flush=True)
+    print()
+    return fechas
+
+
+def raiz_de_grupo(nombre):
+    """IMG_1234.HEIC, IMG_1234.MOV, IMG_1234.AAE e IMG_O1234.AAE pertenecen al mismo grupo."""
+    base = nombre.rsplit(".", 1)[0]
+    if nombre.upper().endswith(".AAE") and base.upper().startswith("IMG_O"):
+        base = base[:4] + base[5:]
+    return base
+
+
+def planificar(origen, indice, prefijo=""):
+    """Lista de (ruta_actual, clave_origen, tamaño, destino_relativo) para todo lo que hay en origen.
+
+    La clave es '<prefijo><carpeta>/<nombre>': el prefijo identifica el móvil cuando no es el principal."""
+    grupos = defaultdict(list)
+    sueltos = []
+    for carpeta in sorted(p for p in origen.iterdir() if p.is_dir() and not p.name.startswith(".")):
+        for f in sorted(carpeta.iterdir()):
+            if not f.is_file() or f.name.startswith(".") or f.name.endswith(".descargando"):
+                continue
+            if f.suffix.lower() in MEDIOS:
+                grupos[(carpeta.name, raiz_de_grupo(f.name))].append(f)
+            else:
+                sueltos.append(f)
+    for f in sorted(origen.iterdir()):
+        if f.is_file() and not f.name.startswith("."):
+            sueltos.append(f)
+
+    todos = [f for g in grupos.values() for f in g]
+    if not todos and not sueltos:
+        return []
+    print(f"   🔎 {len(todos)} fotos y vídeos en {len({c for c, _ in grupos})} carpetas")
+    fechas = leer_fechas([f for f in todos if f.suffix.lower() != ".aae"])
+
+    ocupados = {destino for _, destino in indice.values()}
+    ocupados |= {str(p.relative_to(RAIZ)) for p in RAIZ.glob("[0-9][0-9][0-9][0-9]/*/*")}
+    ocupados |= {str(p.relative_to(RAIZ)) for p in RAIZ.glob(f"{SIN_FECHA}/*")}
+    plan = []
+
+    for (carpeta, raiz), archivos in sorted(grupos.items()):
+        # Ya planificado en una ejecución que se cortó: se reutiliza el destino del índice
+        if all(f"{prefijo}{carpeta}/{f.name}" in indice for f in archivos):
+            for f in archivos:
+                tamano, destino = indice[f"{prefijo}{carpeta}/{f.name}"]
+                plan.append((f, f"{prefijo}{carpeta}/{f.name}", tamano, destino))
+            continue
+        # Fecha del grupo: la de la imagen (en las Live Photos el vídeo hereda la de la foto),
+        # si no la del vídeo, y si no la fecha que tenía el archivo en el iPhone.
+        principal = sorted(archivos, key=lambda f: (f.suffix.lower() not in IMAGENES, f.suffix.lower() == ".aae"))
+        fecha = next((fechas.get(str(f)) for f in principal if fechas.get(str(f))), None)
+        if fecha is None:
+            fecha = fecha_del_nombre(principal[0].name)
+        if fecha is None:
+            fecha = fecha_valida(dt.datetime.fromtimestamp(principal[0].stat().st_mtime).strftime("%Y:%m:%d %H:%M:%S"))
+        if fecha is None:
+            directorio = SIN_FECHA
+            delante = ""
+        else:
+            directorio = f"{fecha:%Y}/{fecha:%Y-%m}"
+            delante = f"{fecha:%Y-%m-%d %H.%M.%S} "
+
+        def destinos(extra):
+            return [f"{directorio}/{delante}{f.stem}{extra}{f.suffix}" for f in archivos]
+
+        nuevos = destinos("")
+        if any(d in ocupados for d in nuevos):
+            nuevos = destinos(f" ({carpeta})")
+            n = 2
+            while any(d in ocupados for d in nuevos):
+                nuevos = destinos(f" ({carpeta}-{n})")
+                n += 1
+        for f, destino in zip(archivos, nuevos):
+            ocupados.add(destino)
+            plan.append((f, f"{prefijo}{carpeta}/{f.name}", f.stat().st_size, destino))
+
+    for f in sueltos:
+        carpeta = f.parent.name if f.parent != origen else "DCIM"
+        destino = f"{OTROS}/{carpeta}_{f.name}"
+        n = 2
+        while destino in ocupados:
+            destino = f"{OTROS}/{carpeta}_{n}_{f.name}"
+            n += 1
+        ocupados.add(destino)
+        clave = f"{carpeta}/{f.name}" if f.parent != origen else f.name
+        plan.append((f, f"{prefijo}{clave}", f.stat().st_size, destino))
+    return plan
+
+
+def mover(plan):
+    hechos = 0
+    for i, (actual, _, _, destino) in enumerate(plan, 1):
+        final = RAIZ / destino
+        if not actual.exists() and final.exists():
+            continue  # ya movido en una ejecución anterior
+        if final.exists():
+            fallo(f"{destino} ya existe; no lo sobrescribo. No he movido nada más.")
+        final.parent.mkdir(parents=True, exist_ok=True)
+        os.rename(actual, final)
+        hechos += 1
+        if i % 500 == 0 or i == len(plan):
+            print(f"\r   📦 Moviendo: {i}/{len(plan)}", end="", flush=True)
+    print()
+    return hechos
+
+
+def borrar_carpetas_vacias(origen):
+    for carpeta in sorted(origen.iterdir()):
+        if carpeta.is_dir() and not any(carpeta.iterdir()):
+            carpeta.rmdir()
+    if origen != RAIZ and not any(origen.iterdir()):
+        origen.rmdir()
+
+
+def deshacer():
+    indice = leer_indice()
+    if not indice:
+        fallo("No hay índice: no hay nada que deshacer.")
+    dcim = RAIZ / "DCIM"
+    devueltos = 0
+    for origen, (_, destino) in indice.items():
+        actual = RAIZ / destino
+        vuelta = dcim / origen.replace("::", "/")  # otros móviles: DCIM/<móvil>/<carpeta>/<nombre>
+        if not actual.exists():
+            continue
+        if vuelta.exists():
+            fallo(f"{vuelta} ya existe; no lo sobrescribo.")
+        vuelta.parent.mkdir(parents=True, exist_ok=True)
+        os.rename(actual, vuelta)
+        devueltos += 1
+    for d in sorted(RAIZ.glob("*/*"), reverse=True) + sorted(RAIZ.glob("*")):
+        if d.is_dir() and d.name != "DCIM" and not any(d.iterdir()):
+            d.rmdir()
+    INDICE.rename(INDICE.with_suffix(".deshecho"))
+    print(f"✅ Devueltos {devueltos} archivos a {dcim}")
+
+
+def main():
+    global RAIZ, INDICE
+    parser = argparse.ArgumentParser(description="Organiza las fotos del iPhone por año y mes.")
+    parser.add_argument("--simular", action="store_true", help="solo enseña qué haría")
+    parser.add_argument("--deshacer", action="store_true", help="devuelve todo a las carpetas del iPhone")
+    parser.add_argument("--origen", type=Path, help="carpeta con <carpeta>/<archivo> (por defecto <raiz>/DCIM)")
+    parser.add_argument("--raiz", type=Path, required=True, help="carpeta de fotos organizada")
+    parser.add_argument("--prefijo", default="", help="identificador del móvil en el índice (vacío = iPhone principal)")
+    args = parser.parse_args()
+
+    RAIZ = args.raiz.resolve()
+    INDICE = RAIZ / ".indice-iphone.tsv"
+    args.origen = args.origen or RAIZ / "DCIM"
+
+    if not RAIZ.is_dir():
+        fallo(f"No encuentro {RAIZ}. ¿Está enchufado y montado el disco?")
+    if args.deshacer:
+        return deshacer()
+    if not args.origen.is_dir():
+        print("✅ No hay nada que organizar.")
+        return
+
+    indice = leer_indice()
+    print(f"📂 Organizando {args.origen}")
+    plan = planificar(args.origen, indice, args.prefijo)
+    if not plan:
+        print("✅ No hay nada que organizar.")
+        return
+
+    anios = Counter(d.split("/")[0] for *_, d in plan)
+    renombrados = sum(1 for *_, d in plan if d.endswith(")" + Path(d).suffix))
+    print(f"\n📊 {len(plan)} archivos:")
+    for anio, n in sorted(anios.items()):
+        print(f"   {anio}: {n}")
+    print(f"   Con la carpeta del iPhone añadida al nombre (fecha y nombre repetidos): {renombrados}")
+    print("   Ejemplos:")
+    for actual, _, _, destino in plan[:: max(1, len(plan) // 6)][:6]:
+        print(f"      {actual.parent.name}/{actual.name}  →  {destino}")
+
+    if args.simular:
+        print("\n(Modo simulación: no he movido nada.)")
+        return
+
+    anadir_al_indice((clave, tamano, destino) for _, clave, tamano, destino in plan if clave not in indice)
+    movidos = mover(plan)
+    borrar_carpetas_vacias(args.origen)
+    print(f"\n✅ Movidos {movidos} archivos. Índice en {INDICE}")
+
+
+if __name__ == "__main__":
+    main()

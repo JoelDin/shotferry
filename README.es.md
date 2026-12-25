@@ -163,6 +163,8 @@ solo se han simulado en las pruebas automáticas. Si algo falla con el tuyo,
 | `--browser` | usa el navegador habitual en vez de una ventana propia |
 | `--port N`, `--no-open` | puerto fijo; arranca sin abrir nada |
 
+¿Prefieres la terminal? Los scripts de los que nació Shotferry están en [scripts/](scripts/README.es.md), para Linux y Windows.
+
 ## Desarrollo
 
 ```bash
